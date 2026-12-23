@@ -1787,13 +1787,40 @@
     const video = els.scanVideo;
     if (!video || !video.videoWidth) return null;
     const canvas = els.scanCanvas;
-    const w = video.videoWidth;
-    const h = video.videoHeight;
-    canvas.width = w;
-    canvas.height = h;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+
+    // Crop to the card overlay frame (matches .scan-overlay-frame inset: top 6%, left 8%, right 8%, bottom 6%)
+    const frame = { left: 0.08, top: 0.06, right: 0.08, bottom: 0.06 };
+    const sx = Math.round(vw * frame.left);
+    const sy = Math.round(vh * frame.top);
+    const sw = Math.round(vw * (1 - frame.left - frame.right));
+    const sh = Math.round(vh * (1 - frame.top - frame.bottom));
+
+    // Scale up a bit for OCR clarity
+    const scale = Math.max(1, Math.min(2, 1200 / Math.max(sw, sh)));
+    canvas.width = Math.round(sw * scale);
+    canvas.height = Math.round(sh * scale);
     const ctx = canvas.getContext('2d');
-    ctx.drawImage(video, 0, 0, w, h);
-    return canvas.toDataURL('image/jpeg', 0.9);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+
+    // Slight contrast boost for OCR
+    try {
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = img.data;
+      const contrast = 1.15;
+      const intercept = 128 * (1 - contrast);
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = Math.min(255, Math.max(0, d[i] * contrast + intercept));
+        d[i+1] = Math.min(255, Math.max(0, d[i+1] * contrast + intercept));
+        d[i+2] = Math.min(255, Math.max(0, d[i+2] * contrast + intercept));
+      }
+      ctx.putImageData(img, 0, 0);
+    } catch (_) { /* ignore */ }
+
+    return canvas.toDataURL('image/jpeg', 0.92);
   }
 
   function extractCardHints(text) {
@@ -1843,6 +1870,19 @@
     return { raw, lines, setId, localId, nameGuess };
   }
 
+  function showOcrText(text) {
+    const el = document.getElementById('scanOcrText');
+    if (el) el.textContent = text && String(text).trim() ? String(text) : '(none)';
+  }
+
+  async function recognizeText(imgData, lang) {
+    if (!window.Tesseract) throw new Error('Tesseract not loaded.');
+    const result = await Tesseract.recognize(imgData, lang, {
+      logger: m => { if (m.status) setScanStatus(`OCR (${lang}): ${m.status} ${m.progress ? Math.round(m.progress*100)+'%' : ''}`); }
+    });
+    return result?.data?.text || '';
+  }
+
   async function runScanCapture() {
     if (ui.scanBusy) return;
     const imgData = captureFrame();
@@ -1853,13 +1893,28 @@
     const dbLang = els.scanApiLangSelect.value || 'en';
     setScanStatus(`Scanning (${ocrLang})...`);
     try {
-      if (!window.Tesseract) throw new Error('Tesseract not loaded.');
-      const result = await Tesseract.recognize(imgData, ocrLang, {
-        logger: m => { if (m.status) setScanStatus(`OCR: ${m.status} ${m.progress ? Math.round(m.progress*100)+'%' : ''}`); }
-      });
-      const text = result?.data?.text || '';
-      const hints = extractCardHints(text);
-      await handleScanResult({ imgData, text, hints, dbLang });
+      let text = await recognizeText(imgData, ocrLang);
+      let hints = extractCardHints(text);
+
+      // If no set+number found and we used a non-latin OCR, try an english pass for the numbers
+      if (!hints.setId && !/eng/.test(ocrLang)) {
+        setScanStatus('Trying English OCR pass for set/number...');
+        try {
+          const text2 = await recognizeText(imgData, 'eng');
+          const hints2 = extractCardHints(text2);
+          // merge
+          if (hints2.setId && hints2.localId) {
+            hints = { ...hints, setId: hints2.setId, localId: hints2.localId };
+            text = text + '\n--- eng pass ---\n' + text2;
+          } else if (!hints.nameGuess && hints2.nameGuess) {
+            hints.nameGuess = hints2.nameGuess;
+            text = text + '\n--- eng pass ---\n' + text2;
+          }
+        } catch (e) { console.warn('eng fallback OCR failed', e); }
+      }
+
+      showOcrText(text);
+      await handleScanResult({ imgData, text, hints, dbLang, ocrLang });
     } catch (err) {
       console.error(err);
       setScanStatus('Scan failed: ' + (err.message || err));
@@ -1870,30 +1925,62 @@
     }
   }
 
+  function normalizeCardId(setId, localId) {
+    const s = String(setId || '').trim().toLowerCase();
+    let n = String(localId || '').trim();
+    // keep leading zeros as-is but also generate variants
+    return { setId: s, localId: n };
+  }
+
+  function cardIdVariants(setId, localId) {
+    const s = String(setId || '').trim().toLowerCase();
+    const raw = String(localId || '').trim();
+    const variants = new Set();
+    if (!s || !raw) return [];
+    variants.add(`${s}-${raw}`);
+    // numeric padding variants
+    const numMatch = raw.match(/^(\d+)([a-zA-Z]*)$/);
+    if (numMatch) {
+      const num = numMatch[1];
+      const suffix = numMatch[2] || '';
+      variants.add(`${s}-${String(Number(num))}${suffix}`); // no padding
+      variants.add(`${s}-${String(Number(num)).padStart(3, '0')}${suffix}`);
+      variants.add(`${s}-${String(Number(num)).padStart(2, '0')}${suffix}`);
+      variants.add(`${s}-${num}${suffix}`); // original
+    }
+    return [...variants];
+  }
+
+  async function resolveCardIdAcrossLangs(setId, localId, preferredLang) {
+    const ids = cardIdVariants(setId, localId);
+    const langs = [preferredLang, 'en', 'ja', 'ko', 'zh-tw'].filter((v, i, a) => v && a.indexOf(v) === i);
+    let lastErr = null;
+    for (const id of ids) {
+      for (const lang of langs) {
+        try {
+          const p = await addPrintingById(id, lang, 'scan');
+          return { printing: p, id, lang };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    }
+    throw lastErr || new Error('Card not found');
+  }
+
   async function handleScanResult({ imgData, text, hints, dbLang }) {
     // 1) If we found set+number, try direct resolve (best for non-English cards)
     if (hints.setId && hints.localId) {
-      const cardId = `${hints.setId}-${hints.localId}`;
-      setScanStatus(`Found ${cardId}. Resolving...`);
+      setScanStatus(`Found ${hints.setId}-${hints.localId}. Resolving across languages...`);
       try {
-        const p = await addPrintingById(cardId, dbLang, 'scan');
-        addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || hints.setId} #${p.localId} (${dbLang.toUpperCase()})`, imgData });
-        setScanStatus(`Added ${p.name} (${cardId}).`);
+        const { printing: p, id, lang } = await resolveCardIdAcrossLangs(hints.setId, hints.localId, dbLang);
+        addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || hints.setId} #${p.localId} (${lang.toUpperCase()}, ${id})`, imgData });
+        setScanStatus(`Added ${p.name} (${id}, ${lang.toUpperCase()}).`);
         refreshAfterChange();
         return;
       } catch (err) {
-        // try english fallback
-        if (dbLang !== 'en') {
-          try {
-            const p = await addPrintingById(cardId, 'en', 'scan');
-            addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || hints.setId} #${p.localId} (EN fallback)`, imgData });
-            setScanStatus(`Added ${p.name} (${cardId}) via EN fallback.`);
-            refreshAfterChange();
-            return;
-          } catch (_) { /* continue */ }
-        }
-        addScanLog({ status: 'warn', title: `Found ${cardId} but could not resolve`, text: 'Try manual add or different DB language.', imgData });
-        setScanStatus(`OCR found ${cardId} but lookup failed. Try manual add.`);
+        addScanLog({ status: 'warn', title: `Found ${hints.setId}-${hints.localId} but lookup failed`, text: 'Try manual add, a different DB language, or check the set ID.', imgData });
+        setScanStatus(`OCR found ${hints.setId}-${hints.localId} but lookup failed. Try manual set+number or a different DB language.`);
         // fall through to name guess
       }
     }
@@ -1901,30 +1988,33 @@
     // 2) Try name guess search
     if (hints.nameGuess) {
       setScanStatus(`Searching by name: "${hints.nameGuess}"...`);
-      try {
-        const results = await searchCardsByName(hints.nameGuess, dbLang);
-        const list = Array.isArray(results) ? results : [];
-        if (list.length === 1) {
-          const p = await addPrintingById(list[0].id, dbLang, 'scan-name');
-          addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `Matched by name "${hints.nameGuess}"`, imgData });
-          setScanStatus(`Added ${p.name} (name match).`);
-          refreshAfterChange();
-          return;
-        } else if (list.length > 1) {
-          addScanLog({ status: 'info', title: `Name match: "${hints.nameGuess}"`, text: `${list.length} candidates. Use Library search to pick the exact printing.`, imgData });
-          setScanStatus(`Found ${list.length} candidates for "${hints.nameGuess}". Use Library to pick exact printing.`);
-          // Pre-fill library search
-          els.librarySearchInput.value = hints.nameGuess;
-          return;
+      const langsToTry = [dbLang, 'en', 'ko', 'ja'].filter((v, i, a) => v && a.indexOf(v) === i);
+      for (const lang of langsToTry) {
+        try {
+          const results = await searchCardsByName(hints.nameGuess, lang);
+          const list = Array.isArray(results) ? results : [];
+          if (list.length === 1) {
+            const p = await addPrintingById(list[0].id, lang, 'scan-name');
+            addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `Matched by name "${hints.nameGuess}" (${lang.toUpperCase()})`, imgData });
+            setScanStatus(`Added ${p.name} (name match, ${lang.toUpperCase()}).`);
+            refreshAfterChange();
+            return;
+          } else if (list.length > 1) {
+            addScanLog({ status: 'info', title: `Name match: "${hints.nameGuess}"`, text: `${list.length} candidates (${lang.toUpperCase()}). Use Library search to pick the exact printing.`, imgData });
+            setScanStatus(`Found ${list.length} candidates for "${hints.nameGuess}". Use Library to pick exact printing.`);
+            els.librarySearchInput.value = hints.nameGuess;
+            els.libraryLangSelect.value = lang;
+            return;
+          }
+        } catch (err) {
+          console.warn('name search failed', lang, err);
         }
-      } catch (err) {
-        console.warn('name search failed', err);
       }
     }
 
     // 3) Nothing resolved
-    addScanLog({ status: 'warn', title: 'Could not identify card', text: hints.raw ? `OCR: ${hints.raw.slice(0, 120)}` : 'No text detected.', imgData });
-    setScanStatus('Could not identify card. Try better lighting, or use manual set+number.');
+    addScanLog({ status: 'warn', title: 'Could not identify card', text: hints.raw ? `OCR: ${hints.raw.slice(0, 140)}` : 'No text detected. Try manual set+number.', imgData });
+    setScanStatus('Could not identify card. For Korean cards, manual set ID + number is most reliable (e.g. sv2a 002).');
   }
 
   function addScanLog({ status, title, text, imgData }) {
@@ -1973,27 +2063,16 @@
     // Try parse as set-number
     const m = raw.match(/^([a-zA-Z0-9]+)[-\s]+(\d+[a-zA-Z]?)$/);
     if (m) {
-      const cardId = `${m[1].toLowerCase()}-${m[2]}`;
-      setScanStatus(`Resolving ${cardId}...`);
+      setScanStatus(`Resolving ${m[1].toLowerCase()}-${m[2]}...`);
       try {
-        const p = await addPrintingById(cardId, dbLang, 'scan-manual');
-        addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || ''} #${p.localId}`, imgData: '' });
-        setScanStatus(`Added ${p.name}.`);
+        const { printing: p, id, lang } = await resolveCardIdAcrossLangs(m[1], m[2], dbLang);
+        addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || ''} #${p.localId} (${lang.toUpperCase()}, ${id})`, imgData: '' });
+        setScanStatus(`Added ${p.name} (${id}, ${lang.toUpperCase()}).`);
         els.scanManualInput.value = '';
         refreshAfterChange();
         return;
       } catch (err) {
-        if (dbLang !== 'en') {
-          try {
-            const p = await addPrintingById(cardId, 'en', 'scan-manual');
-            addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || ''} #${p.localId} (EN)`, imgData: '' });
-            setScanStatus(`Added ${p.name} (EN fallback).`);
-            els.scanManualInput.value = '';
-            refreshAfterChange();
-            return;
-          } catch (_) {}
-        }
-        setScanStatus(`Could not resolve "${cardId}".`);
+        setScanStatus(`Could not resolve "${m[1].toLowerCase()}-${m[2]}". Try a different set ID/number or DB language.`);
         return;
       }
     }
@@ -2128,4 +2207,8 @@
   else init();
 
 })();
+
+
+
+
 

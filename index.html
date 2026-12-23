@@ -514,17 +514,34 @@
               </div>
               <p class="help-text">Point the camera at the card. For best results, fill the frame with the card and keep it flat. For non-English cards, pick the matching OCR/DB language or use manual set+number below.</p>
 
-              <div class="scanner-viewport">
-                <video id="scanVideo" class="scan-video" autoplay playsinline muted></video>
-                <canvas id="scanCanvas" class="scan-canvas"></canvas>
-                <div class="scan-overlay-frame">
-                  <div class="scan-corner scan-corner-tl"></div>
-                  <div class="scan-corner scan-corner-tr"></div>
-                  <div class="scan-corner scan-corner-bl"></div>
-                  <div class="scan-corner scan-corner-br"></div>
+              <div class="scanner-viewport-wrap">
+                <div class="scanner-viewport" id="scannerViewport">
+                  <video id="scanVideo" class="scan-video" autoplay playsinline muted></video>
+                  <canvas id="scanCanvas" class="scan-canvas"></canvas>
+                  <div class="scan-overlay-frame" id="scanOverlayFrame">
+                    <div class="scan-corner scan-corner-tl"></div>
+                    <div class="scan-corner scan-corner-tr"></div>
+                    <div class="scan-corner scan-corner-bl"></div>
+                    <div class="scan-corner scan-corner-br"></div>
+                    <div class="scan-frame-label">ALIGN CARD HERE</div>
+                  </div>
+                  <div class="scan-status-badge" id="scanStatusBadge">CAMERA OFF</div>
+                  <div class="scan-dim-overlay" aria-hidden="true"></div>
                 </div>
-                <div class="scan-status-badge" id="scanStatusBadge">CAMERA OFF</div>
+                <div class="scan-side-hint">
+                  <div class="scan-side-hint-title">SCAN TIPS</div>
+                  <ul>
+                    <li>Fill the card frame</li>
+                    <li>Keep it flat &amp; bright</li>
+                    <li>For Korean cards, set+number is most reliable</li>
+                    <li>Try EN+KO OCR mode</li>
+                  </ul>
+                </div>
               </div>
+              <details class="scan-ocr-details">
+                <summary class="scan-ocr-summary">Show last OCR text</summary>
+                <pre class="scan-ocr-text" id="scanOcrText">(none)</pre>
+              </details>
 
               <div class="manual-add-row">
                 <input class="pd-input" id="scanManualInput" type="text" placeholder="Manual: name or set-number (e.g. sv2a-001)" />
@@ -565,3 +582,4 @@
   <script src="app.js"></script>
 </body>
 </html>
+
