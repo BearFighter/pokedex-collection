@@ -290,14 +290,21 @@
                   </div>
                 </div>
               </div>
+            </div>
 
-              <div class="pd-card pd-card-detail" id="collectionDetailCard">
-                <div class="pd-card-head">
-                  <span class="pd-card-head-dot"></span>
-                  <h2 class="pd-card-title">POKéDEX ENTRY</h2>
-                  <span class="pd-card-head-sub" id="detailDexNo">---</span>
+            <!-- Pokédex entry modal -->
+            <div class="pd-modal hidden" id="detailModal" aria-hidden="true">
+              <div class="pd-modal-backdrop" id="detailModalBackdrop"></div>
+              <div class="pd-modal-card" role="dialog" aria-modal="true" aria-labelledby="detailName">
+                <div class="pd-modal-head">
+                  <div class="pd-modal-head-left">
+                    <span class="pd-card-head-dot"></span>
+                    <h2 class="pd-card-title">POKÉDEX ENTRY</h2>
+                    <span class="pd-card-head-sub" id="detailDexNo">---</span>
+                  </div>
+                  <button class="pd-btn pd-btn-small pd-btn-dark" id="detailCloseBtn" type="button">CLOSE</button>
                 </div>
-                <div class="pd-card-body">
+                <div class="pd-modal-body">
                   <div class="detail-empty" id="detailEmpty">
                     <div class="detail-empty-icon">&#9675;</div>
                     <p>Select a Pokémon from your collection to see its entry.</p>
@@ -335,11 +342,34 @@
                       <h3 class="detail-section-title">OWNED PRINTINGS</h3>
                       <div class="detail-printings" id="detailPrintings"></div>
                     </div>
+
+                    <div class="detail-section">
+                      <h3 class="detail-section-title">ALL CARDS FOR THIS POKÉMON (MISSING &amp; OWNED)</h3>
+                      <p class="help-text" style="margin-top:0;">Browse cards from the database for this Pokémon. Add missing cards or remove owned ones.</p>
+                      <div class="toolbar" style="margin-bottom:8px;">
+                        <div class="toolbar-left">
+                          <select class="pd-select" id="detailCardLangSelect" title="Card language">
+                            <option value="en">English</option>
+                            <option value="ja">Japanese</option>
+                            <option value="ko">Korean</option>
+                            <option value="zh-tw">Chinese (TW)</option>
+                          </select>
+                          <button class="pd-btn pd-btn-small" id="detailLoadCardsBtn" type="button">LOAD CARDS</button>
+                        </div>
+                        <div class="toolbar-right">
+                          <span class="pd-label-inline" id="detailCardsStatus">Not loaded.</span>
+                        </div>
+                      </div>
+                      <div class="detail-all-cards" id="detailAllCards">
+                        <div class="empty-note small">Press LOAD CARDS to see all printings for this Pokémon (and which ones you’re missing).</div>
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
           </section>
+
           <!-- ===== LIBRARY TAB ===== -->
           <section class="dex-panel hidden" id="panel-library">
             <div class="panel-grid panel-grid-library">
