@@ -1382,6 +1382,19 @@
     }
   }
 
+  async function mapLimit(items, limit, fn) {
+    const out = [];
+    let i = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (i < items.length) {
+        const idx = i++;
+        out[idx] = await fn(items[idx], idx);
+      }
+    });
+    await Promise.all(workers);
+    return out;
+  }
+
   // -------------------- LIBRARY: SEARCH --------------------
   async function runLibrarySearch() {
     const name = String(els.librarySearchInput.value || '').trim();
@@ -2023,18 +2036,24 @@
     try {
       els.scanStatusBadge.textContent = 'STARTING...';
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 2560, min: 1280 },
+          height: { ideal: 1920, min: 720 }
+        },
         audio: false
       });
       ui.scanStream = stream;
       els.scanVideo.srcObject = stream;
       await els.scanVideo.play();
+      const actualW = els.scanVideo.videoWidth || 0;
+      const actualH = els.scanVideo.videoHeight || 0;
       els.scanStatusBadge.textContent = 'CAMERA READY';
       els.scanStartBtn.disabled = true;
       els.scanCaptureBtn.disabled = false;
       if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
       els.scanStopBtn.disabled = false;
-      setScanStatus('Camera ready. Set context, align card, then press CAPTURE.');
+      setScanStatus(`Camera ready (${actualW}x${actualH}). Set context, align card, then press CAPTURE.`);
     } catch (err) {
       console.error(err);
       els.scanStatusBadge.textContent = 'CAMERA ERROR';
@@ -2075,8 +2094,14 @@
     const sw = Math.round(vw * (1 - frame.left - frame.right));
     const sh = Math.round(vh * (1 - frame.top - frame.bottom));
 
-    // Scale up a bit for OCR clarity
-    const scale = Math.max(1, Math.min(2.2, 1400 / Math.max(sw, sh)));
+    // Scale up for OCR clarity. OCR on card numbers needs a large, sharp image.
+    // Target ~2200px on the long side, allow generous upscale for low-res cameras, but never downscale.
+    const longSide = Math.max(sw, sh);
+    const targetLong = 2200;
+    const minLong = 1600;
+    let scale = targetLong / Math.max(1, longSide);
+    if (longSide * scale < minLong) scale = minLong / Math.max(1, longSide);
+    scale = Math.max(1, Math.min(4, scale));
     canvas.width = Math.round(sw * scale);
     canvas.height = Math.round(sh * scale);
     const ctx = canvas.getContext('2d');
@@ -2084,7 +2109,7 @@
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
 
-    // Slight contrast boost for OCR
+    // Slight contrast/sharpness boost for OCR
     try {
       const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const d = img.data;
@@ -2098,7 +2123,7 @@
       ctx.putImageData(img, 0, 0);
     } catch (_) { /* ignore */ }
 
-    return canvas.toDataURL('image/jpeg', 0.92);
+    return canvas.toDataURL('image/jpeg', 0.96);
   }
 
   function extractCardHints(text) {
