@@ -493,7 +493,7 @@
               <button class="pd-btn pd-btn-small pd-btn-dark" id="scannerCloseBtn" type="button">CLOSE</button>
             </div>
             <div class="scanner-drawer-body">
-              <div class="scanner-controls">
+              <div class="scanner-controls scanner-controls-top">
                 <select class="pd-select" id="scanLangSelect" title="Scan language">
                   <option value="eng">OCR: English</option>
                   <option value="kor">OCR: Korean</option>
@@ -513,36 +513,44 @@
                   <option value="frame" selected>Crop: Card frame</option>
                   <option value="full">Crop: Full frame</option>
                 </select>
-                <button class="pd-btn pd-btn-primary" id="scanStartBtn" type="button">START CAMERA</button>
-                <button class="pd-btn" id="scanCaptureBtn" type="button" disabled>CAPTURE</button>
-                <button class="pd-btn pd-btn-dark" id="scanStopBtn" type="button" disabled>STOP</button>
               </div>
-              <p class="help-text">Point the camera at the card. For best results, fill the frame with the card and keep it flat. <strong>For a whole Korean set:</strong> set "Set context" once (e.g. the Japanese set ID for that release), then scan/capture cards — number-only reads will resolve in that set. Korean releases match Japanese sets; KO gaps fall back to JA/EN automatically.</p>
+              <p class="help-text">Set a <strong>Set context</strong> for best results (Korean releases match Japanese sets). Use <strong>Match by image</strong> for visual matching (no OCR) or <strong>Scan OCR</strong> to read the number.</p>
 
               <div class="scanner-viewport-wrap">
-                <div class="scanner-viewport" id="scannerViewport">
-                  <video id="scanVideo" class="scan-video" autoplay playsinline muted></video>
-                  <canvas id="scanCanvas" class="scan-canvas"></canvas>
-                  <div class="scan-overlay-frame" id="scanOverlayFrame">
-                    <div class="scan-corner scan-corner-tl"></div>
-                    <div class="scan-corner scan-corner-tr"></div>
-                    <div class="scan-corner scan-corner-bl"></div>
-                    <div class="scan-corner scan-corner-br"></div>
-                    <div class="scan-frame-label">ALIGN CARD HERE</div>
+                <div class="scanner-camera-col">
+                  <div class="scanner-viewport" id="scannerViewport">
+                    <video id="scanVideo" class="scan-video" autoplay playsinline muted></video>
+                    <canvas id="scanCanvas" class="scan-canvas"></canvas>
+                    <div class="scan-overlay-frame" id="scanOverlayFrame">
+                      <div class="scan-corner scan-corner-tl"></div>
+                      <div class="scan-corner scan-corner-tr"></div>
+                      <div class="scan-corner scan-corner-bl"></div>
+                      <div class="scan-corner scan-corner-br"></div>
+                      <div class="scan-frame-label">ALIGN CARD HERE</div>
+                    </div>
+                    <div class="scan-status-badge" id="scanStatusBadge">CAMERA OFF</div>
+                    <div class="scan-dim-overlay" aria-hidden="true"></div>
                   </div>
-                  <div class="scan-status-badge" id="scanStatusBadge">CAMERA OFF</div>
-                  <div class="scan-dim-overlay" aria-hidden="true"></div>
+                  <div class="scanner-capture-bar">
+                    <button class="pd-btn pd-btn-dark" id="scanStartBtn" type="button">START</button>
+                    <button class="pd-btn pd-btn-primary scan-capture-main" id="scanCaptureBtn" type="button" disabled>CAPTURE &amp; MATCH</button>
+                    <button class="pd-btn" id="scanOcrBtn" type="button" disabled>OCR ONLY</button>
+                    <button class="pd-btn pd-btn-dark" id="scanStopBtn" type="button" disabled>STOP</button>
+                  </div>
                 </div>
                 <div class="scan-side-hint">
                   <div class="scan-side-hint-title">SCAN TIPS</div>
                   <ul>
                     <li>Fill the card frame</li>
                     <li>Keep it flat &amp; bright</li>
-                    <li>For Korean cards, set+number is most reliable</li>
-                    <li>Try EN+KO OCR mode</li>
+                    <li><strong>Best:</strong> set context + CAPTURE &amp; MATCH (visual, no OCR)</li>
+                    <li>For Korean cards, use the matching Japanese set ID</li>
+                    <li>OCR is fallback only</li>
                   </ul>
+                  <div class="scan-match-status" id="scanMatchStatus"></div>
                 </div>
               </div>
+              <div class="scan-matches" id="scanMatches"></div>
               <details class="scan-ocr-details">
                 <summary class="scan-ocr-summary">Show last OCR text</summary>
                 <pre class="scan-ocr-text" id="scanOcrText">(none)</pre>

@@ -725,6 +725,7 @@
     scanStartBtn: $('scanStartBtn'),
     scanCaptureBtn: $('scanCaptureBtn'),
     scanStopBtn: $('scanStopBtn'),
+    scanOcrBtn: $('scanOcrBtn'),
     scanVideo: $('scanVideo'),
     scanCanvas: $('scanCanvas'),
     scanStatusBadge: $('scanStatusBadge'),
@@ -733,6 +734,8 @@
     scanStatus: $('scanStatus'),
     scanLogList: $('scanLogList'),
     scanClearBtn: $('scanClearBtn'),
+    scanMatchStatus: $('scanMatchStatus'),
+    scanMatches: $('scanMatches'),
 
     // footer
     exportBtn: $('exportBtn'),
@@ -1753,6 +1756,198 @@
     });
   }
 
+  // -------------------- VISUAL MATCH (no OCR) --------------------
+  const matchCache = new Map(); // key: lang|setId -> { cards: [{id,localId,name,image,hash}] }
+
+  function dhashFromImageData(imgData, w, h) {
+    // dHash: resize to 9x8 grayscale, compare adjacent horizontal pixels => 64-bit as hex
+    // imgData is RGBA from a canvas of size w x h (we expect 9x8)
+    let bits = '';
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w - 1; x++) {
+        const i1 = (y * w + x) * 4;
+        const i2 = (y * w + (x + 1)) * 4;
+        const g1 = imgData.data[i1] * 0.299 + imgData.data[i1+1] * 0.587 + imgData.data[i1+2] * 0.114;
+        const g2 = imgData.data[i2] * 0.299 + imgData.data[i2+1] * 0.587 + imgData.data[i2+2] * 0.114;
+        bits += g1 > g2 ? '1' : '0';
+      }
+    }
+    // also vertical hash for better discrimination
+    let bitsV = '';
+    for (let y = 0; y < h - 1; y++) {
+      for (let x = 0; x < w - 1; x++) {
+        const i1 = (y * w + x) * 4;
+        const i2 = ((y + 1) * w + x) * 4;
+        const g1 = imgData.data[i1] * 0.299 + imgData.data[i1+1] * 0.587 + imgData.data[i1+2] * 0.114;
+        const g2 = imgData.data[i2] * 0.299 + imgData.data[i2+1] * 0.587 + imgData.data[i2+2] * 0.114;
+        bitsV += g1 > g2 ? '1' : '0';
+      }
+    }
+    const toHex = (bin) => {
+      let out = '';
+      for (let i = 0; i < bin.length; i += 4) out += parseInt(bin.slice(i, i + 4).padEnd(4,'0'), 2).toString(16);
+      return out;
+    };
+    return toHex(bits) + ':' + toHex(bitsV);
+  }
+
+  function hashFromCanvasSource(source, sw, sh) {
+    const w = 9, h = 9;
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(source, 0, 0, sw, sh, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h);
+    return dhashFromImageData(data, w, h);
+  }
+
+  function hammingHex(a, b) {
+    if (!a || !b) return 999;
+    const [a1,a2] = String(a).split(':');
+    const [b1,b2] = String(b).split(':');
+    const dist = (x,y) => {
+      let d = 0;
+      const len = Math.max((x||'').length, (y||'').length);
+      for (let i = 0; i < len; i++) {
+        const nx = parseInt((x||'')[i] || '0', 16);
+        const ny = parseInt((y||'')[i] || '0', 16);
+        let v = nx ^ ny;
+        while (v) { d += v & 1; v >>= 1; }
+      }
+      return d;
+    };
+    return dist(a1,b1) + dist(a2,b2);
+  }
+
+  function loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Image load failed: ' + url));
+      img.src = url;
+    });
+  }
+
+  async function loadSetForMatching(setId, lang) {
+    const key = String(lang || 'en').toLowerCase() + '|' + String(setId || '').toLowerCase();
+    if (matchCache.has(key)) return matchCache.get(key);
+
+    const langs = langFallbackOrder(lang);
+    let setData = null;
+    let usedLang = lang;
+    let cards = [];
+    for (const l of langs) {
+      try {
+        const sd = await getSet(setId, l);
+        const arr = Array.isArray(sd.cards) ? sd.cards : [];
+        if (arr.length) { setData = sd; cards = arr; usedLang = l; break; }
+      } catch (_) { /* try next */ }
+    }
+    if (!cards.length) throw new Error('No cards found for set ' + setId);
+
+    const entry = { setId, lang: usedLang, name: setData?.name || setId, cards: [], ready: false };
+    matchCache.set(key, entry);
+
+    // Build card list with image URLs
+    entry.cards = cards.map(c => {
+      const img = c.image ? (c.image + '/low.webp') : '';
+      return { id: c.id, localId: c.localId || '', name: c.name || '', image: img, hash: null };
+    }).filter(c => c.image);
+
+    return entry;
+  }
+
+  async function computeSetHashes(entry, onProgress) {
+    if (entry.ready) return entry;
+    const total = entry.cards.length;
+    let done = 0;
+    await mapLimit(entry.cards, 4, async (card) => {
+      if (card.hash) { done++; return; }
+      try {
+        const img = await loadImage(card.image);
+        card.hash = hashFromCanvasSource(img, img.naturalWidth, img.naturalHeight);
+      } catch (e) {
+        card.hash = null;
+      }
+      done++;
+      if (onProgress) onProgress(done, total);
+    });
+    entry.ready = entry.cards.some(c => c.hash);
+    return entry;
+  }
+
+  async function matchCaptureToSetContext(imgDataUrl, setId, lang) {
+    const statusEl = els.scanMatchStatus;
+    const matchesEl = els.scanMatches;
+    if (!setId) {
+      if (statusEl) statusEl.textContent = 'Set a Set context (e.g. sv2a) to use visual matching.';
+      if (matchesEl) matchesEl.innerHTML = '';
+      return null;
+    }
+    if (statusEl) statusEl.textContent = 'Loading set ' + setId + '...';
+    const entry = await loadSetForMatching(setId, lang);
+    if (statusEl) statusEl.textContent = 'Indexing ' + entry.name + ' (' + entry.cards.length + ' cards)...';
+    await computeSetHashes(entry, (done, total) => {
+      if (statusEl) statusEl.textContent = 'Indexing ' + entry.name + ': ' + done + '/' + total;
+    });
+
+    // hash captured image
+    const capImg = await loadImage(imgDataUrl);
+    const capHash = hashFromCanvasSource(capImg, capImg.naturalWidth, capImg.naturalHeight);
+
+    const ranked = entry.cards
+      .filter(c => c.hash)
+      .map(c => ({ ...c, dist: hammingHex(capHash, c.hash) }))
+      .sort((a,b) => a.dist - b.dist)
+      .slice(0, 6);
+
+    if (statusEl) statusEl.textContent = 'Top visual matches from ' + entry.name + ' (' + entry.lang.toUpperCase() + '). Click ADD to confirm.';
+    renderScanMatches(ranked, entry.lang);
+    return ranked;
+  }
+
+  function renderScanMatches(matches, lang) {
+    const el = els.scanMatches;
+    if (!el) return;
+    if (!matches || !matches.length) {
+      el.innerHTML = '<div class="empty-note">No matches.</div>';
+      return;
+    }
+    el.innerHTML = matches.map((m, i) => {
+      const inColl = !!(store.printings[m.id] && isOwnedPrinting(store.printings[m.id]));
+      return `
+        <div class="scan-match-card ${i === 0 ? 'is-best' : ''}">
+          <img class="scan-match-img" src="${esc(m.image)}" alt="${esc(m.name)}" loading="lazy" />
+          <div class="scan-match-name">${esc(m.name)}</div>
+          <div class="scan-match-sub">#${esc(m.localId)} • ${esc(m.id)}</div>
+          <div class="scan-match-score">match dist: ${m.dist}</div>
+          <div class="scan-match-actions">
+            <button class="mini-btn primary scan-match-add" data-id="${esc(m.id)}" data-lang="${esc(lang || 'en')}">${inColl ? 'ADD +1' : 'ADD'}</button>
+            ${inColl ? '<span class="badge badge-owned">OWNED</span>' : ''}
+          </div>
+        </div>`;
+    }).join('');
+
+    $('.scan-match-add', el).forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-id');
+        const lang = btn.getAttribute('data-lang') || 'en';
+        btn.disabled = true;
+        btn.textContent = '...';
+        try {
+          await addPrintingById(id, lang, 'visual-match');
+          btn.textContent = 'ADDED';
+          refreshAfterChange();
+        } catch (err) {
+          console.error(err);
+          btn.textContent = 'ERR';
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
   // -------------------- SCANNER --------------------
   function openScanner() {
     els.scannerDrawer.classList.remove('hidden');
@@ -1784,6 +1979,7 @@
       els.scanStatusBadge.textContent = 'CAMERA READY';
       els.scanStartBtn.disabled = true;
       els.scanCaptureBtn.disabled = false;
+      if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
       els.scanStopBtn.disabled = false;
       setScanStatus('Camera ready. Point at a card and press CAPTURE.');
     } catch (err) {
@@ -1802,6 +1998,7 @@
     if (els.scanStatusBadge) els.scanStatusBadge.textContent = 'CAMERA OFF';
     if (els.scanStartBtn) els.scanStartBtn.disabled = false;
     if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = true;
+    if (els.scanOcrBtn) els.scanOcrBtn.disabled = true;
     if (els.scanStopBtn) els.scanStopBtn.disabled = true;
   }
 
@@ -1904,6 +2101,35 @@
       logger: m => { if (m.status) setScanStatus(`OCR (${lang}): ${m.status} ${m.progress ? Math.round(m.progress*100)+'%' : ''}`); }
     });
     return result?.data?.text || '';
+  }
+
+  async function runVisualMatchCapture() {
+    if (ui.scanBusy) return;
+    const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
+    if (!contextSet) {
+      setScanStatus('Visual match needs a Set context. Enter a set ID (e.g. sv2a) or use OCR ONLY.');
+      if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'Enter a Set context to enable visual matching.';
+      return;
+    }
+    const imgData = captureFrame((els.scanCropSelect ? els.scanCropSelect.value : 'frame'));
+    if (!imgData) { setScanStatus('Camera not ready.'); return; }
+    ui.scanBusy = true;
+    els.scanCaptureBtn.disabled = true;
+    if (els.scanOcrBtn) els.scanOcrBtn.disabled = true;
+    const dbLang = els.scanApiLangSelect.value || 'en';
+    setScanStatus('Matching card visually against ' + contextSet + '...');
+    try {
+      await matchCaptureToSetContext(imgData, contextSet, dbLang);
+      setScanStatus('Visual match complete. Pick the correct card below.');
+    } catch (err) {
+      console.error(err);
+      setScanStatus('Visual match failed: ' + (err.message || err) + '. Try OCR ONLY or manual set+number.');
+      if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'Match failed: ' + (err.message || err);
+    } finally {
+      ui.scanBusy = false;
+      els.scanCaptureBtn.disabled = false;
+      if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
+    }
   }
 
   async function runScanCapture() {
@@ -2176,7 +2402,8 @@
     els.scannerCloseBtn.addEventListener('click', closeScanner);
     els.scanStartBtn.addEventListener('click', startCamera);
     els.scanStopBtn.addEventListener('click', stopCamera);
-    els.scanCaptureBtn.addEventListener('click', runScanCapture);
+    els.scanCaptureBtn.addEventListener('click', runVisualMatchCapture);
+    if (els.scanOcrBtn) els.scanOcrBtn.addEventListener('click', runScanCapture);
     els.scanManualBtn.addEventListener('click', runScanManual);
     els.scanManualInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runScanManual(); });
     els.scanClearBtn.addEventListener('click', clearScanLog);

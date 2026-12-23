@@ -1436,6 +1436,42 @@ code {
   margin: 12px 0;
   flex-wrap: wrap;
 }
+.scanner-camera-col {
+  width: min(100%, 420px);
+  flex-shrink: 0;
+}
+.scanner-capture-bar {
+  display: flex;
+  gap: 0;
+  align-items: stretch;
+  border: 4px solid #2a2a2a;
+  border-top: none;
+  border-radius: 0 0 14px 14px;
+  overflow: hidden;
+  background: #2a2a2a;
+  box-shadow: 0 6px 14px rgba(0,0,0,0.2);
+}
+.scanner-capture-bar .pd-btn {
+  border-radius: 0;
+  border: none;
+  border-right: 2px solid #1a1a1a;
+  box-shadow: none;
+  padding: 14px 10px;
+  font-size: 8px;
+  flex: 1;
+}
+.scanner-capture-bar .pd-btn:last-child { border-right: none; }
+.scanner-capture-bar .pd-btn:active { transform: none; filter: brightness(0.95); }
+.scan-capture-main {
+  flex: 1.6 !important;
+  font-size: 9px !important;
+  letter-spacing: 0.5px;
+}
+.scanner-camera-col .scanner-viewport {
+  border-radius: 14px 14px 0 0;
+  border-bottom: none;
+  width: 100%;
+}
 .scanner-viewport {
   position: relative;
   width: min(100%, 420px);
@@ -1553,6 +1589,41 @@ code {
   overflow: auto;
   background: #f8f6ee;
 }
+.scan-match-status {
+  margin-top: 12px;
+  font-family: 'VT323', monospace;
+  font-size: 18px;
+  color: #4a6a50;
+  line-height: 1.4;
+}
+.scan-matches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.scan-match-card {
+  background: #ece8d8;
+  border: 2px solid #b8b4a0;
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.scan-match-card.is-best { border-color: #3a9a5a; box-shadow: 0 0 0 2px rgba(58,154,90,0.2); }
+.scan-match-img {
+  width: 100%;
+  aspect-ratio: 5/7;
+  object-fit: contain;
+  background: #ddd8c8;
+  border-radius: 4px;
+  border: 1px solid #c8c2a8;
+}
+.scan-match-name { font-weight: 800; font-size: 13px; color: #1f2a1a; }
+.scan-match-sub { font-family: 'VT323', monospace; font-size: 16px; color: #6a6658; line-height: 1.2; }
+.scan-match-score { font-family: 'Press Start 2P', monospace; font-size: 7px; color: #5a6a54; }
+.scan-match-actions { display: flex; gap: 6px; margin-top: auto; }
 .scan-log { margin-top: 16px; }
 .scan-log-head {
   display: flex; justify-content: space-between; align-items: center; gap: 10px;
@@ -1647,9 +1718,11 @@ code {
   .detail-art-wrap { width: min(220px, 100%); }
 }
 @media (max-width: 700px) {
-  .scanner-viewport { width: min(100%, 360px); margin: 0 auto; }
+  .scanner-camera-col { width: min(100%, 360px); margin: 0 auto; }
+  .scanner-viewport { width: 100%; margin: 0; }
   .scanner-viewport-wrap { flex-direction: column; align-items: center; }
   .scan-side-hint { width: 100%; }
+  .scanner-capture-bar .pd-btn { padding: 12px 6px; font-size: 7px; }
   .app { padding: 12px 10px 24px; }
   .pd-top { padding: 14px 14px 0; min-height: 110px; }
   .pd-body { padding: 16px 14px 20px; }
