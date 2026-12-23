@@ -223,16 +223,17 @@
     const existing = store.printings[base.id];
     const markOwned = opts.markOwned !== false;
     if (existing) {
+      const nextQty = markOwned ? Math.max(1, (Number(existing.qty) || 0) + (existing.owned ? 1 : 1)) : (Number(existing.qty) || 0);
       store.printings[base.id] = {
         ...existing, ...base,
-        owned: existing.owned,
-        qty: existing.qty,
+        owned: markOwned ? true : existing.owned,
+        qty: markOwned ? nextQty : existing.qty,
         ownedVariants: existing.ownedVariants || {},
         note: existing.note || '',
         addedAt: existing.addedAt || now(),
         source: existing.source || source,
       };
-      if (markOwned && !existing.owned) { store.printings[base.id].owned = true; store.printings[base.id].qty = store.printings[base.id].qty || 1; }
+      if (store.printings[base.id].owned && (!store.printings[base.id].qty || store.printings[base.id].qty < 1)) store.printings[base.id].qty = 1;
     } else {
       const ownedVariants = {};
       const vks = variantKeysFor(base);
@@ -2127,3 +2128,4 @@
   else init();
 
 })();
+
