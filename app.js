@@ -1,4 +1,4 @@
-﻿/* Pokédex Collection Tracker
+﻿/* MasterDex - Pokédex Collection Tracker
  * Static GitHub Pages app. No backend.
  * - Gated login (client-side)
  * - TCGdex v2 for card data (multi-language)
@@ -16,6 +16,8 @@
     kaeden: { password: 'Charizard2007', label: 'Kaeden' },
     cody:   { password: 'Bulbasaur1999', label: 'Cody' },
   };
+  // Storage keys keep their original "pokedex*" names on purpose: renaming
+  // them would orphan collections already saved on people's devices.
   const SESSION_KEY = 'pokedexSessionV1';
   let currentUser = null;
   const STORE_KEY = 'pokedexCollectionV1';
@@ -128,6 +130,19 @@
     try { localStorage.setItem(EVO_CACHE_KEY, JSON.stringify(evoCache)); } catch { /* ignore quota */ }
   }
   let evoCache = loadEvoCache();
+
+  // -------------------- UI PREFERENCES (per device) --------------------
+  // Kept out of the collection store so they are not exported/imported.
+  const PREFS_KEY = 'pokedexPrefsV1';
+  function loadPrefs() {
+    try { const p = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); return p && typeof p === 'object' ? p : {}; } catch { return {}; }
+  }
+  const prefs = loadPrefs();
+  function savePrefs() { try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore quota */ } }
+
+  // The 4-variant game info is on by default; the preference is remembered
+  // per device. The rule explanation is separate (behind its own "?" help).
+  let gameModeOn = typeof prefs.gameMode === 'boolean' ? prefs.gameMode : true;
 
   // -------------------- API --------------------
   async function fetchJson(url) {
@@ -650,8 +665,10 @@
           const branch = branches[bi];
           const branchDexSet = new Set(branch.map(x => x.dex).filter(Boolean));
           const members = family.members.filter(m => branchDexSet.has(m.dex));
-          // Only include this branch group if it has any owned member
-          if (!members.length) continue;
+          // A branch only counts when something beyond the shared root is owned:
+          // Eevee appears in every eeveelution branch, which used to render a
+          // phantom "Eevee → Espeon" group for Pokémon that aren't collected.
+          if (!members.some(m => m.dex !== rootDex)) continue;
           // Sort members by position in branch
           members.sort((a,b) => {
             const ia = branch.findIndex(x => x.dex === a.dex);
@@ -768,6 +785,7 @@
     cameraScanBtn: $('cameraScanBtn'),
 
     // overview
+    gameModeToggle: $('gameModeToggle'),
     statOwnedPokemon: $('statOwnedPokemon'),
     statTotalCards: $('statTotalCards'),
     statPlayable: $('statPlayable'),
@@ -839,20 +857,19 @@
     goalAddBtn: $('goalAddBtn'),
     goalStatus: $('goalStatus'),
     goalsList: $('goalsList'),
-    goalsList: $('goalsList'),
     goalsPriorityList: $('goalsPriorityList'),
     goalsSetBars: $('goalsSetBars'),
 
     // scanner
     scannerDrawer: $('scannerDrawer'),
     scannerCloseBtn: $('scannerCloseBtn'),
+    scanFabBtn: $('scanFabBtn'),
     scanLangSelect: $('scanLangSelect'),
     scanApiLangSelect: $('scanApiLangSelect'),
     scanSetContext: $('scanSetContext'),
     scanCropSelect: $('scanCropSelect'),
     scanStartBtn: $('scanStartBtn'),
     scanCaptureBtn: $('scanCaptureBtn'),
-    scanStopBtn: $('scanStopBtn'),
     scanOcrBtn: $('scanOcrBtn'),
     scanVideo: $('scanVideo'),
     scanCanvas: $('scanCanvas'),
@@ -890,6 +907,49 @@
     const nearPlayable = ownedGroups.filter(g => g.nearPlayable).length;
     const setsTouched = new Set(ownedPrintings.map(p => p.set?.id).filter(Boolean)).size;
     return { groups, ownedGroups, ownedPrintings, totalCards, uniquePrints, playable, nearPlayable, setsTouched };
+  }
+
+  // Long explanatory copy is collapsed behind a small "?" in each section
+  // header instead of being plastered over every card.
+  let helpSeq = 0;
+  function setupHelpToggles() {
+    const containers = $$('.pd-card, .pd-modal-card, .scan-modal-card');
+    for (const card of containers) {
+      const helps = $$('.help-text, .goal-hint, .game-rule-note', card);
+      if (!helps.length) continue;
+      const head = card.querySelector('.pd-card-head, .pd-modal-head, .scan-modal-head');
+      if (!head || head.querySelector('.help-toggle')) continue;
+      helps.forEach(h => {
+        h.classList.add('is-help-collapsed');
+        if (!h.id) h.id = 'help-' + (++helpSeq);
+      });
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'help-toggle';
+      btn.textContent = '?';
+      btn.title = 'Show help for this section';
+      btn.setAttribute('aria-label', 'Show help for this section');
+      btn.setAttribute('aria-expanded', 'false');
+      const title = head.querySelector('.pd-card-title, .scan-modal-title');
+      if (title) title.insertAdjacentElement('afterend', btn);
+      else head.appendChild(btn);
+      btn.addEventListener('click', () => {
+        const open = btn.getAttribute('aria-expanded') === 'true';
+        btn.setAttribute('aria-expanded', String(!open));
+        helps.forEach(h => h.classList.toggle('is-help-collapsed', open));
+      });
+    }
+  }
+
+  // Show/hide the 4-variant game information (game stat tiles, priority list)
+  // without touching the master-collecting parts. The rule explanation is
+  // handled separately by the "?" help toggle.
+  function applyGameMode() {
+    $$('.game-only').forEach(el => el.classList.toggle('hidden', !gameModeOn));
+    if (els.gameModeToggle) {
+      els.gameModeToggle.textContent = `GAME MODE: ${gameModeOn ? 'ON' : 'OFF'}`;
+      els.gameModeToggle.setAttribute('aria-pressed', String(gameModeOn));
+    }
   }
 
   function renderOverview() {
@@ -1061,6 +1121,10 @@
         renderDetail(g || null);
         openDetailModal();
       });
+      // Rows are divs with role="button"; make the keyboard actually work.
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); }
+      });
     });
 
     // Keep selection
@@ -1177,14 +1241,15 @@
     renderDetailVariants(g);
     renderDetailPrintings(g);
 
-    // Card collection (all printings, missing/owned)
+    // Card collection (all printings, missing/owned). Loaded on demand: the
+    // browser only fetches details for up to 120 cards, which is a lot of
+    // requests on a phone, so opening an entry no longer auto-downloads them.
     const selectedLang = String(els.detailCardLangSelect?.value || ui.detailCards.lang || 'en');
     const same = ui.detailCards.key === g.key && ui.detailCards.lang === selectedLang && Array.isArray(ui.detailCards.cards) && ui.detailCards.cards.length > 0;
-    if (!same) {
-      resetDetailCardsSection();
-      loadDetailAllCards(true);
-    } else {
+    if (same) {
       renderDetailAllCards(g);
+    } else {
+      resetDetailCardsSection();
     }
   }
 
@@ -1345,7 +1410,7 @@
   function resetDetailCardsSection() {
     ui.detailCards = { key: null, lang: (els.detailCardLangSelect?.value || 'en'), cards: [], loading: false };
     if (els.detailCardsStatus) els.detailCardsStatus.textContent = 'Not loaded.';
-    if (els.detailAllCards) els.detailAllCards.innerHTML = '<div class="empty-note small">Loading cards for this Pok\u00e9mon...</div>';
+    if (els.detailAllCards) els.detailAllCards.innerHTML = '<div class="empty-note small">Press LOAD CARDS to see all printings for this Pokémon (and which ones you\u2019re missing).</div>';
   }
 
   async function loadDetailAllCards(force) {
@@ -2034,7 +2099,7 @@
     els.libraryModeSets.classList.toggle('active', isSet);
     els.libraryModePokemon.setAttribute('aria-pressed', String(!isSet));
     els.libraryModeSets.setAttribute('aria-pressed', String(isSet));
-    els.libraryQueryInput.placeholder = isSet ? 'Set ID (e.g. base1, sv2a, swsh1)' : 'Search Pokémon name (e.g. Pikachu, Eevee)...';
+    els.libraryQueryInput.placeholder = isSet ? 'Set ID (e.g. sv2a)' : 'Search Pokémon name...';
     els.libraryActionBtn.textContent = isSet ? 'LOAD SET' : 'SEARCH';
   }
 
@@ -2570,20 +2635,38 @@
   }
 
   // -------------------- SCANNER --------------------
+  function isMobileLayout() { return window.matchMedia('(max-width: 700px)').matches; }
+
   function openScanner() {
     els.scannerDrawer.classList.remove('hidden');
     els.scannerDrawer.setAttribute('aria-hidden', 'false');
-    // scroll into view
-    els.scannerDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    document.body.classList.add('scanner-open');
+    if (isMobileLayout()) {
+      // Full-screen overlay on phones: start at the top, don't move the page.
+      els.scannerDrawer.scrollTop = 0;
+    } else {
+      els.scannerDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
   }
   function closeScanner() {
     stopCamera();
+    closeScanSettings();
+    closeScanDetail();
     els.scannerDrawer.classList.add('hidden');
     els.scannerDrawer.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('scanner-open');
   }
   function toggleScanner() {
     if (els.scannerDrawer.classList.contains('hidden')) openScanner();
     else closeScanner();
+  }
+
+  // START doubles as STOP once the camera runs, and the main button says what
+  // it will actually do (first tap starts the camera, second one captures).
+  function syncScannerButtons() {
+    const on = !!ui.scanStream;
+    if (els.scanStartBtn) els.scanStartBtn.textContent = on ? 'STOP' : 'START';
+    if (els.scanCaptureBtn) els.scanCaptureBtn.textContent = on ? 'CAPTURE' : 'START CAMERA';
   }
 
   async function startCamera() {
@@ -2613,10 +2696,9 @@
       const actualW = els.scanVideo.videoWidth || 0;
       const actualH = els.scanVideo.videoHeight || 0;
       els.scanStatusBadge.textContent = 'CAMERA READY';
-      els.scanStartBtn.disabled = true;
       els.scanCaptureBtn.disabled = false;
       if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
-      els.scanStopBtn.disabled = false;
+      syncScannerButtons();
       const lowRes = actualW > 0 && actualW < 1000;
       setScanStatus(`Camera ready (${actualW}x${actualH}). ` + (lowRes
         ? 'LOW RESOLUTION - OCR will struggle. Use a full-resolution photo instead.'
@@ -2635,11 +2717,10 @@
     }
     if (els.scanVideo) els.scanVideo.srcObject = null;
     if (els.scanStatusBadge) els.scanStatusBadge.textContent = 'CAMERA OFF';
-    if (els.scanStartBtn) els.scanStartBtn.disabled = false;
-    // Keep capture/OCR clickable so they can auto-start camera and guide the user.
+    // Keep capture/OCR clickable so they can auto-start the camera and guide the user.
     if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = false;
     if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
-    if (els.scanStopBtn) els.scanStopBtn.disabled = true;
+    syncScannerButtons();
   }
 
   function setScanStatus(msg) { els.scanStatus.textContent = msg || ''; }
@@ -2986,8 +3067,8 @@
       addScanLog({ status: 'warn', title: 'Visual match failed', text: String(err.message || err), imgData });
     } finally {
       ui.scanBusy = false;
-      els.scanCaptureBtn.disabled = !ui.scanStream;
-      if (els.scanOcrBtn) els.scanOcrBtn.disabled = !ui.scanStream;
+      els.scanCaptureBtn.disabled = false;
+      if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
     }
   }
 
@@ -3093,8 +3174,8 @@
       addScanLog({ status: 'warn', title: 'OCR failed', text: String(err.message || err) + (text ? ' | OCR read: ' + text.slice(0, 160) : ''), imgData });
     } finally {
       ui.scanBusy = false;
-      els.scanCaptureBtn.disabled = !ui.scanStream;
-      if (els.scanOcrBtn) els.scanOcrBtn.disabled = !ui.scanStream;
+      els.scanCaptureBtn.disabled = false;
+      if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
     }
   }
 
@@ -3532,9 +3613,9 @@
 
   function bindScanner() {
     els.cameraScanBtn.addEventListener('click', toggleScanner);
+    if (els.scanFabBtn) els.scanFabBtn.addEventListener('click', toggleScanner);
     els.scannerCloseBtn.addEventListener('click', closeScanner);
-    els.scanStartBtn.addEventListener('click', startCamera);
-    els.scanStopBtn.addEventListener('click', stopCamera);
+    els.scanStartBtn.addEventListener('click', () => { if (ui.scanStream) stopCamera(); else startCamera(); });
     els.scanCaptureBtn.addEventListener('click', runVisualMatchCapture);
     if (els.scanOcrBtn) els.scanOcrBtn.addEventListener('click', runScanCapture);
     els.scanManualBtn.addEventListener('click', runScanManual);
@@ -3577,6 +3658,7 @@
       if (els.scanDetailModal && !els.scanDetailModal.classList.contains('hidden')) { closeScanDetail(); return; }
       if (els.scanSettingsModal && !els.scanSettingsModal.classList.contains('hidden')) { closeScanSettings(); return; }
       if (els.detailModal && !els.detailModal.classList.contains('hidden')) { closeDetailModal(); return; }
+      if (els.scannerDrawer && !els.scannerDrawer.classList.contains('hidden')) { closeScanner(); return; }
     });
   }
 
@@ -3584,7 +3666,7 @@
   function exportCollection() {
     const payload = {
       exportedAt: new Date().toISOString(),
-      app: 'pokedex-collection',
+      app: 'masterdex',
       version: 1,
       store,
     };
@@ -3674,6 +3756,15 @@
     bindGoals();
     bindScanner();
 
+    if (els.gameModeToggle) {
+      els.gameModeToggle.addEventListener('click', () => {
+        gameModeOn = !gameModeOn;
+        prefs.gameMode = gameModeOn;
+        savePrefs();
+        applyGameMode();
+      });
+    }
+
     els.exportBtn.addEventListener('click', exportCollection);
     els.importInput.addEventListener('change', (e) => importCollection(e.target.files?.[0]));
   }
@@ -3681,6 +3772,9 @@
   function init() {
     bind();
     renderScanLog();
+    applyGameMode();
+    setupHelpToggles();
+    syncScannerButtons();
 
     if (isLoggedIn()) {
       showApp();

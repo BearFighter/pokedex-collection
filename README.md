@@ -1,6 +1,6 @@
-﻿# Pokédex Collection Tracker
+﻿# MasterDex
 
-A static, GitHub-Pages-ready Pokémon TCG collection tracker styled like a classic Pokédex.
+A static, GitHub-Pages-ready Pokémon TCG collection tracker styled like a classic Pokédex. Installable as a PWA (standalone on iOS/Android home screens).
 
 ## Features
 - **Gated login** (client-side) with a closed-Pokédex login screen that animates open.
@@ -8,10 +8,12 @@ A static, GitHub-Pages-ready Pokémon TCG collection tracker styled like a class
 - **Evolution-chain sorting** (A–Z by chain), plus Pokédex-number and alphabetical sorting.
   - Divergent evolution families (e.g. Eevee) are split into separate branch chains.
 - **Library search** to find cards and add printings you own.
-- **Card scanner** (camera + OCR via Tesseract.js) with EN/KO/JA/ZH OCR options and manual set+number fallback.
+- **Card scanner** (camera + OCR via Tesseract.js) with EN/KO/JA/ZH OCR options and manual set+number fallback. Full-screen scanner on phones with a card-shaped viewfinder.
 - **Overview dashboard** showing totals, generation breakdown, top sets, and near-playable priorities.
+  - The 4-variant **game mode** info (rule explainer, playable/near stats, priority list) can be toggled on/off and is remembered per device.
 - **Goals tab** for generation goals, set/master-set goals, and custom goals.
 - **Export/Import** your collection as JSON.
+- **Installable PWA** with manifest, home-screen icons, safe-area handling for notched phones.
 - Data is stored locally in your browser (`localStorage`).
 
 ## Login

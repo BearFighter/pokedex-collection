@@ -1,10 +1,13 @@
-﻿# Handoff — Pokédex Collection Tracker
+﻿# Handoff — MasterDex
 
 ## Where this lives
 - **Local repo:** `F:\Pokemon TCG exploration game\pokedex-collection`
 - **GitHub repo:** https://github.com/BearFighter/pokedex-collection
 - **GitHub Pages:** https://bearfighter.github.io/pokedex-collection/ (deploys from `master` / root)
-- **Branch:** `master` (clean and pushed at time of handoff, latest commit `e1dd41f`)
+- **Branch:** `master`
+
+The app is called **MasterDex**. The folder, repo and storage keys keep their original
+`pokedex` names on purpose (renaming the localStorage keys would orphan saved collections).
 
 Originally split out of the larger `F:\Pokemon TCG exploration game` workspace (`playtest-app` collection feature) into a standalone static GitHub Pages app.
 
@@ -20,7 +23,7 @@ A static Pokémon TCG collection tracker styled like a classic Pokédex (red cla
 
 ### Main UX
 - **Closed Pokédex login screen** that animates open on success.
-- **Top-left Pokédex lens = scanner button** (opens the scanner drawer).
+- **Top-left Pokédex lens = scanner button** (opens the scanner drawer). On phones there is also a floating scanner button (bottom right) and the scanner opens as a full-screen overlay.
 - Tabs: **Overview**, **Collection**, **Library**, **Goals**; footer has **EXPORT / IMPORT**.
 
 #### Overview
@@ -52,6 +55,22 @@ Goal types (each has an inline hint in the UI):
 - **Custom goal** — manual counter with +1/-1.
 - Goals panel also shows nearly-playable priorities and per-set completion bars.
 - Note: species/artist/set target counts are **snapshots at creation time**; new releases don't update them automatically.
+
+## Mobile / PWA pass
+Primary use case is an iPhone 16 PWA added to the home screen; Android phones are the secondary case.
+
+- **Installable PWA:** `manifest.webmanifest` (standalone, theme #a80820), `icons/` (192, 512, maskable 512, apple-touch 180), `theme-color`, `apple-mobile-web-app-*` meta. Status bar style is `black` (page starts below it).
+- **Safe areas:** `--sat/--sab/--sal/--sar` CSS vars wrap every `env(safe-area-inset-*)` use (header, footer, fixed scanner, modals). `100dvh` is used instead of `100vh` where it matters.
+- **Compact header:** on phones the clock and LEDs hide, the lens shrinks, and the title/subtitle stay on one line.
+- **Tab bar:** 4 equal columns with tiny labels (no horizontal scrollbar), and it is `position: sticky` on phones. `.dex-shell` uses `overflow: clip` (not `hidden`) so sticky works.
+- **Overview game mode:** the "GAME MODE" button in the Trainer Overview head toggles the rule note, the PLAYABLE/NEAR tiles and the Priority Catch List. Default is ON on desktop, OFF on phones; the choice is saved in `pokedexPrefsV1` (not exported).
+- **Scanner is a full-screen overlay on phones** (`position: fixed`, sticky dark header, body scroll locked). The viewfinder keeps its intentional card-shaped 5:7 aspect, only height-capped to the screen. START doubles as STOP; the capture button reads START CAMERA until the stream runs. Matches sit directly under the capture bar and scroll horizontally as a carousel.
+- **Scanner settings/details are viewport-fixed modals** - on phones they are bottom sheets. (They used to be absolutely positioned inside the very tall drawer body, so they could open off-screen.)
+- **Detail modal is a full-screen sheet on phones** with a sticky head and safe-area padding.
+- **No nested scroll traps on phones:** the collection list and library results scroll with the page.
+- **Library search field is the main element:** full-width input, full-width SEARCH button, language select below, long help text hidden on phones.
+- **Touch targets:** buttons/checkboxes/mini-btns are enlarged on phones.
+- **Login fits small screens:** below 720px tall the decorative numpad hides.
 
 ## Data & storage
 - **Collection store:** `pokedexCollectionV1` — `{ v, updatedAt, displayChoices, printings: { [cardId]: {...} }, goals: [] }`.
@@ -134,7 +153,8 @@ Opened from the lens button. Works from the live camera **or a photo file (USE A
 
 ## Files
 - `index.html` — UI structure (login, shell, tabs, modals, scanner drawer)
-- `styles.css` — Pokédex styling / responsive layout
+- `styles.css` — Pokédex styling / responsive layout, including the mobile/PWA section at the end
 - `app.js` — all logic
+- `manifest.webmanifest` + `icons/` — PWA install metadata and home-screen icons
 - `README.md` — public-facing description
 - `HANDOFF.md` — this file
