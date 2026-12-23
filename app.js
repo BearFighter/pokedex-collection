@@ -182,6 +182,29 @@
     attacks.forEach(a => bits.push(a.name + (a.damage ? ` (${a.damage})` : '')));
     return bits.length ? bits.join(' • ') : (card.category === 'Trainer' ? (card.trainerType || 'Trainer') : (card.category || 'No attacks/abilities listed'));
   }
+  function cardReleaseDate(card) {
+    const d = card?.set?.releaseDate || card?.releaseDate || '';
+    const t = Date.parse(d);
+    return Number.isFinite(t) ? t : Infinity;
+  }
+
+  function isMechanicVariantOwned(card) {
+    const sig = mechanicSignature(card);
+    const key = pokemonKey(card);
+    for (const p of Object.values(store.printings || {})) {
+      if (!isOwnedPrinting(p)) continue;
+      if (pokemonKey(p) !== key) continue;
+      if (mechanicSignature(p) === sig) return true;
+    }
+    return false;
+  }
+
+  function ownedPrintingsForMechanicVariant(card) {
+    const sig = mechanicSignature(card);
+    const key = pokemonKey(card);
+    return Object.values(store.printings || {}).filter(p => isOwnedPrinting(p) && pokemonKey(p) === key && mechanicSignature(p) === sig);
+  }
+
   function isOwnedPrinting(p) { return !!p && !!p.owned && (Number(p.qty) || 0) > 0; }
   function variantKeysFor(p) {
     const v = p.variants;
@@ -736,6 +759,14 @@
     scanClearBtn: $('scanClearBtn'),
     scanMatchStatus: $('scanMatchStatus'),
     scanMatches: $('scanMatches'),
+    scanSettingsBtn: $('scanSettingsBtn'),
+    scanSettingsModal: $('scanSettingsModal'),
+    scanSettingsBackdrop: $('scanSettingsBackdrop'),
+    scanSettingsCloseBtn: $('scanSettingsCloseBtn'),
+    scanDetailModal: $('scanDetailModal'),
+    scanDetailBackdrop: $('scanDetailBackdrop'),
+    scanDetailCloseBtn: $('scanDetailCloseBtn'),
+    scanDetailBody: $('scanDetailBody'),
 
     // footer
     exportBtn: $('exportBtn'),
@@ -1373,7 +1404,7 @@
       // Cache details in store as catalog entries? No - only store when added. But we need them for display.
       // Render results grouped by pokemon
       renderLibraryResults(details, lang, list.length);
-      els.librarySearchStatus.textContent = `Showing ${details.length} of ${list.length} result(s) (${lang.toUpperCase()}). Click ADD to mark a card as owned.`;
+      els.librarySearchStatus.textContent = `Showing ${details.length} of ${list.length} result(s) (${lang.toUpperCase()}). Unique ability variants shown (earliest print). Click OWN THIS to mark a variant as owned.`;
     } catch (err) {
       console.error(err);
       els.librarySearchStatus.textContent = `Search failed: ${err.message || err}`;
@@ -1392,16 +1423,34 @@
 
     els.libraryResults.innerHTML = groups.map(g => {
       const dexLabel = g.dex !== 99999 ? padDex(g.dex) : '';
+      // Deduplicate by mechanical variant (abilities/attacks). Earliest print represents the variant.
+      const byMech = new Map();
+      for (const card of g.cards) {
+        const sig = mechanicSignature(card);
+        if (!byMech.has(sig)) byMech.set(sig, { sig, representative: card, printings: [] });
+        byMech.get(sig).printings.push(card);
+      }
+      const variants = [...byMech.values()].map(v => {
+        v.printings.sort((a,b) => cardReleaseDate(a) - cardReleaseDate(b) || String(a.id||'').localeCompare(String(b.id||'')));
+        v.representative = v.printings[0] || v.representative;
+        v.owned = isMechanicVariantOwned(v.representative);
+        v.ownedCount = ownedPrintingsForMechanicVariant(v.representative).length;
+        return v;
+      }).sort((a,b) => {
+        // Unowned first? keep stable by earliest release then name
+        return cardReleaseDate(a.representative) - cardReleaseDate(b.representative) || mechanicSummary(a.representative).localeCompare(mechanicSummary(b.representative));
+      });
+
       return `
         <div class="search-pokemon-group">
           <div class="search-pokemon-head">
             <div>
               <div class="search-pokemon-name">${esc(g.name)} <span style="color:#6a6658;font-weight:700;">${esc(dexLabel)}</span></div>
-              <div class="search-pokemon-sub">${g.cards.length} printing${g.cards.length === 1 ? '' : 's'} found</div>
+              <div class="search-pokemon-sub">${variants.length} unique ability variant${variants.length === 1 ? '' : 's'} (${g.cards.length} printing${g.cards.length === 1 ? '' : 's'} found) • earliest print shown</div>
             </div>
           </div>
           <div class="search-printings">
-            ${g.cards.map(card => renderLibraryCardRow(card, lang)).join('')}
+            ${variants.map(v => renderLibraryCardRow(v.representative, lang, { variantOwned: v.owned, ownedCount: v.ownedCount, printCount: v.printings.length })).join('')}
           </div>
         </div>`;
     }).join('');
@@ -1415,12 +1464,14 @@
         btn.textContent = '...';
         try {
           await addPrintingById(id, cardLang, 'library');
-          btn.textContent = 'ADDED';
+          btn.textContent = 'OWNED';
           btn.classList.remove('primary');
           refreshAfterChange();
           // update row style
           const row = btn.closest('.search-printing-row');
           if (row) row.classList.add('in-collection');
+          const badge = row ? row.querySelector('.lib-owned-badge') : null;
+          if (badge) { badge.textContent = 'OWNED'; badge.style.display = ''; }
         } catch (err) {
           console.error(err);
           btn.textContent = 'ERR';
@@ -1431,38 +1482,31 @@
     });
   }
 
-  function renderLibraryCardRow(card, lang) {
+  function renderLibraryCardRow(card, lang, opts = {}) {
     const id = card.id;
-    const inCollection = !!(store.printings[id] && isOwnedPrinting(store.printings[id]));
+    const exactOwned = !!(store.printings[id] && isOwnedPrinting(store.printings[id]));
+    const variantOwned = !!opts.variantOwned || isMechanicVariantOwned(card);
+    const inCollection = exactOwned || variantOwned;
     const setInfo = card.set || {};
     const img = card.image ? `${card.image}/low.webp` : (setInfo.id && card.localId ? `https://assets.tcgdex.net/${lang}/${setInfo.id}/${card.localId}/low.webp` : '');
     const year = setInfo.releaseDate ? String(setInfo.releaseDate).slice(0,4) : '';
     const mech = mechanicSummary(card);
+    const printCount = Number(opts.printCount || 0);
+    const ownedCount = Number(opts.ownedCount || 0);
+    const printNote = printCount > 1 ? ` • ${printCount} reprints` : '';
+    const ownedNote = ownedCount > 0 ? ` • ${ownedCount} owned copy record${ownedCount === 1 ? '' : 's'}` : '';
     return `
       <div class="search-printing-row ${inCollection ? 'in-collection' : ''}">
         ${img ? `<img class="search-card-img" src="${esc(img)}" alt="" loading="lazy" />` : `<div class="search-card-img"></div>`}
         <div class="search-card-meta">
           <div class="search-card-title">${esc(setInfo.name || setInfo.id || 'Set')} #${esc(card.localId || '?')}</div>
-          <div class="search-card-sub">${esc(year)} • ${esc(card.rarity || '—')} • ${esc(mech).slice(0, 80)}</div>
+          <div class="search-card-sub">${esc(year)} • ${esc(card.rarity || '-')} • ${esc(mech).slice(0, 90)}${esc(printNote)}${esc(ownedNote)}</div>
         </div>
         <div class="search-card-actions">
-          ${inCollection ? '<span class="badge badge-owned">OWNED</span>' : ''}
-          <button class="mini-btn primary lib-add-btn" data-id="${esc(id)}" data-lang="${esc(lang)}">${inCollection ? 'ADD +1' : 'ADD'}</button>
+          <span class="badge badge-owned lib-owned-badge" style="${inCollection ? '' : 'display:none;'}">${inCollection ? 'OWNED' : ''}</span>
+          <button class="mini-btn ${inCollection ? '' : 'primary'} lib-add-btn" data-id="${esc(id)}" data-lang="${esc(lang)}">${inCollection ? 'ADD +1' : 'OWN THIS'}</button>
         </div>
       </div>`;
-  }
-
-  async function mapLimit(items, limit, fn) {
-    const out = [];
-    let i = 0;
-    const workers = Array.from({ length: Math.max(1, limit) }, async () => {
-      while (i < items.length) {
-        const idx = i++;
-        out[idx] = await fn(items[idx], idx);
-      }
-    });
-    await Promise.all(workers);
-    return out;
   }
 
   // -------------------- LIBRARY: MANUAL ADD --------------------
@@ -1528,7 +1572,7 @@
         ${cards.map(card => renderSetBrowseRow(card, usedLang, setData)).join('')}
       `;
 
-      $('.set-add-btn', els.setBrowseResults).forEach(btn => {
+      $$('.set-add-btn', els.setBrowseResults).forEach(btn => {
         btn.addEventListener('click', async () => {
           const id = btn.getAttribute('data-id');
           const cardLang = btn.getAttribute('data-lang') || lang;
@@ -1892,6 +1936,11 @@
       if (statusEl) statusEl.textContent = 'Indexing ' + entry.name + ': ' + done + '/' + total;
     });
 
+    const hashedCount = entry.cards.filter(c => c.hash).length;
+    if (!hashedCount) {
+      throw new Error('Could not read set card images (possible image/CORS issue). Try OCR/manual number instead.');
+    }
+
     // hash captured image
     const capImg = await loadImage(imgDataUrl);
     const capHash = hashFromCanvasSource(capImg, capImg.naturalWidth, capImg.naturalHeight);
@@ -1902,7 +1951,7 @@
       .sort((a,b) => a.dist - b.dist)
       .slice(0, 6);
 
-    if (statusEl) statusEl.textContent = 'Top visual matches from ' + entry.name + ' (' + entry.lang.toUpperCase() + '). Click ADD to confirm.';
+    if (statusEl) statusEl.textContent = `Top visual matches from ${entry.name} (${entry.lang.toUpperCase()}). Confirm the right one (no auto-add).`;
     renderScanMatches(ranked, entry.lang);
     return ranked;
   }
@@ -1914,14 +1963,16 @@
       el.innerHTML = '<div class="empty-note">No matches.</div>';
       return;
     }
-    el.innerHTML = matches.map((m, i) => {
+    const bestDist = matches[0] ? matches[0].dist : 999;
+    const uncertain = bestDist > 28;
+    el.innerHTML = (uncertain ? '<div class="empty-note small" style="grid-column:1/-1;color:#8a4a10;">Low confidence match. Check the card/set before adding.</div>' : '') + matches.map((m, i) => {
       const inColl = !!(store.printings[m.id] && isOwnedPrinting(store.printings[m.id]));
       return `
         <div class="scan-match-card ${i === 0 ? 'is-best' : ''}">
           <img class="scan-match-img" src="${esc(m.image)}" alt="${esc(m.name)}" loading="lazy" />
           <div class="scan-match-name">${esc(m.name)}</div>
           <div class="scan-match-sub">#${esc(m.localId)} • ${esc(m.id)}</div>
-          <div class="scan-match-score">match dist: ${m.dist}</div>
+          <div class="scan-match-score">${i === 0 && uncertain ? 'LOW CONFIDENCE • ' : ''}match dist: ${m.dist}</div>
           <div class="scan-match-actions">
             <button class="mini-btn primary scan-match-add" data-id="${esc(m.id)}" data-lang="${esc(lang || 'en')}">${inColl ? 'ADD +1' : 'ADD'}</button>
             ${inColl ? '<span class="badge badge-owned">OWNED</span>' : ''}
@@ -1929,20 +1980,22 @@
         </div>`;
     }).join('');
 
-    $('.scan-match-add', el).forEach(btn => {
+    $$('.scan-match-add', el).forEach(btn => {
       btn.addEventListener('click', async () => {
         const id = btn.getAttribute('data-id');
         const lang = btn.getAttribute('data-lang') || 'en';
         btn.disabled = true;
         btn.textContent = '...';
         try {
-          await addPrintingById(id, lang, 'visual-match');
+          const p = await addPrintingById(id, lang, 'visual-match');
           btn.textContent = 'ADDED';
+          addScanLog({ status: 'good', title: 'Added: ' + (p?.name || id), text: `${p?.set?.name || ''} #${p?.localId || ''} (${String(lang).toUpperCase()}, ${id})`, imgData: p?.image || '' });
           refreshAfterChange();
         } catch (err) {
           console.error(err);
           btn.textContent = 'ERR';
           btn.disabled = false;
+          addScanLog({ status: 'warn', title: 'Add failed', text: `Could not add ${id}: ${err.message || err}`, imgData: '' });
         }
       });
     });
@@ -1981,7 +2034,7 @@
       els.scanCaptureBtn.disabled = false;
       if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
       els.scanStopBtn.disabled = false;
-      setScanStatus('Camera ready. Point at a card and press CAPTURE.');
+      setScanStatus('Camera ready. Set context, align card, then press CAPTURE.');
     } catch (err) {
       console.error(err);
       els.scanStatusBadge.textContent = 'CAMERA ERROR';
@@ -1997,8 +2050,9 @@
     if (els.scanVideo) els.scanVideo.srcObject = null;
     if (els.scanStatusBadge) els.scanStatusBadge.textContent = 'CAMERA OFF';
     if (els.scanStartBtn) els.scanStartBtn.disabled = false;
-    if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = true;
-    if (els.scanOcrBtn) els.scanOcrBtn.disabled = true;
+    // Keep capture/OCR clickable so they can auto-start camera and guide the user.
+    if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = false;
+    if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
     if (els.scanStopBtn) els.scanStopBtn.disabled = true;
   }
 
@@ -2087,12 +2141,108 @@
       if (numOnly) numberOnly = { localId: numOnly[1], total: numOnly[2] };
     }
 
-    // Try to find a name-like line (latin letters, reasonable length)    return { raw, lines, setId, localId, nameGuess };
+    // Try to find a name-like line (latin letters, reasonable length)
+    const banned = /^(hp|stage|basic|evolves|trainer|energy|supporter|item|stadium|ability|attack|weakness|resistance|retreat|illus|illustrator|promo|pokemon|pok.mon|tm|ex|gx|vmax|vstar)$/i;
+    let nameGuess = '';
+    for (const line of lines) {
+      const clean = line.replace(/[^A-Za-z0-9' .\-]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!clean) continue;
+      if (/\d{2,}\s*\/\s*\d+/.test(clean)) continue; // set number line
+      if (/^[^A-Za-z]*$/.test(clean)) continue;
+      const words = clean.split(' ').filter(Boolean);
+      const letters = clean.replace(/[^A-Za-z]/g, '');
+      if (letters.length < 3 || letters.length > 24) continue;
+      if (words.length > 4) continue;
+      if (banned.test(clean)) continue;
+      // prefer a line that looks like a name (starts uppercase, mostly letters)
+      const score = ( /^[A-Z]/.test(clean) ? 2 : 0 ) + (words.length <= 2 ? 2 : 0) + Math.min(letters.length, 12) / 12;
+      if (!nameGuess || score > (nameGuess._score || 0)) nameGuess = { text: clean, _score: score };
+    }
+
+    return { raw, lines, setId, localId, numberOnly, nameGuess: nameGuess ? nameGuess.text : '' };
   }
 
   function showOcrText(text) {
     const el = document.getElementById('scanOcrText');
     if (el) el.textContent = text && String(text).trim() ? String(text) : '(none)';
+  }
+
+  async function makeThumbnail(dataUrl, maxW = 160, quality = 0.72) {
+    if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image')) return dataUrl || '';
+    try {
+      const img = await loadImage(dataUrl);
+      const scale = Math.min(1, maxW / Math.max(img.naturalWidth || maxW, 1));
+      const w = Math.max(1, Math.round((img.naturalWidth || maxW) * scale));
+      const h = Math.max(1, Math.round((img.naturalHeight || maxW) * scale));
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      return c.toDataURL('image/jpeg', quality);
+    } catch {
+      return dataUrl;
+    }
+  }
+
+  function pulseSetContext() {
+    const input = els.scanSetContext;
+    if (!input) return;
+    input.focus({ preventScroll: false });
+    input.style.outline = '2px solid #e05a4a';
+    input.style.boxShadow = '0 0 0 3px rgba(224,90,74,0.2)';
+    setTimeout(() => { input.style.outline = ''; input.style.boxShadow = ''; }, 1200);
+  }
+
+  function openScanSettings() {
+    if (!els.scanSettingsModal) return;
+    els.scanSettingsModal.classList.remove('hidden');
+    els.scanSettingsModal.setAttribute('aria-hidden', 'false');
+  }
+  function closeScanSettings() {
+    if (!els.scanSettingsModal) return;
+    els.scanSettingsModal.classList.add('hidden');
+    els.scanSettingsModal.setAttribute('aria-hidden', 'true');
+  }
+  function openScanDetail(entry) {
+    if (!els.scanDetailModal || !els.scanDetailBody) return;
+    const e = entry || {};
+    const img = e.imgData ? `<img class="scan-detail-shot" src="${e.imgData}" alt="Captured card" />` : `<div class="scan-detail-shot" style="display:flex;align-items:center;justify-content:center;color:#8a2020;font-family:'Press Start 2P',monospace;font-size:24px;">!</div>`;
+    const statusLabel = e.status === 'good' ? 'SUCCESS' : e.status === 'warn' ? 'ERROR / NEEDS REVIEW' : 'INFO';
+    const metaLines = [
+      `Status: ${statusLabel}`,
+      e.title ? `Title: ${e.title}` : '',
+      e.text ? `Details: ${e.text}` : '',
+      e.ts ? `Time: ${new Date(e.ts).toLocaleString()}` : ''
+    ].filter(Boolean).join('\n');
+    els.scanDetailBody.innerHTML = `
+      <div class="scan-detail-layout">
+        ${img}
+        <div>
+          <div class="scan-detail-title">${esc(e.title || 'Scan')}</div>
+          <div class="scan-detail-meta">${esc(metaLines)}</div>
+          <div class="scan-detail-actions">
+            ${e.meta && e.meta.bestId ? `<button class="pd-btn pd-btn-small pd-btn-primary" id="scanDetailAddBest" data-id="${esc(e.meta.bestId)}" data-lang="${esc(els.scanApiLangSelect?.value || 'en')}">ADD BEST MATCH</button>` : ''}
+            ${e.status === 'warn' ? `<button class="pd-btn pd-btn-small" id="scanDetailOpenSettings" type="button">OPEN SETTINGS</button>` : ''}
+          </div>
+        </div>
+      </div>`;
+    const addBtn = document.getElementById('scanDetailAddBest');
+    if (addBtn) addBtn.addEventListener('click', async () => {
+      const id = addBtn.getAttribute('data-id');
+      const lang = addBtn.getAttribute('data-lang') || 'en';
+      addBtn.disabled = true; addBtn.textContent = '...';
+      try { await addPrintingById(id, lang, 'visual-match'); addBtn.textContent = 'ADDED'; refreshAfterChange(); }
+      catch (err) { console.error(err); addBtn.textContent = 'ERR'; addBtn.disabled = false; }
+    });
+    const openSettingsBtn = document.getElementById('scanDetailOpenSettings');
+    if (openSettingsBtn) openSettingsBtn.addEventListener('click', () => { closeScanDetail(); openScanSettings(); });
+    els.scanDetailModal.classList.remove('hidden');
+    els.scanDetailModal.setAttribute('aria-hidden', 'false');
+  }
+  function closeScanDetail() {
+    if (!els.scanDetailModal) return;
+    els.scanDetailModal.classList.add('hidden');
+    els.scanDetailModal.setAttribute('aria-hidden', 'true');
   }
 
   async function recognizeText(imgData, lang) {
@@ -2105,43 +2255,78 @@
 
   async function runVisualMatchCapture() {
     if (ui.scanBusy) return;
-    const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
-    if (!contextSet) {
-      setScanStatus('Visual match needs a Set context. Enter a set ID (e.g. sv2a) or use OCR ONLY.');
-      if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'Enter a Set context to enable visual matching.';
+    if (!ui.scanStream) {
+      setScanStatus('Starting camera...');
+      await startCamera();
+      if (ui.scanStream) setScanStatus('Camera ready. Align the card, then press CAPTURE again.');
       return;
     }
+    const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
     const imgData = captureFrame((els.scanCropSelect ? els.scanCropSelect.value : 'frame'));
-    if (!imgData) { setScanStatus('Camera not ready.'); return; }
+    if (!imgData) {
+      setScanStatus('Camera not ready yet. Tap START and try again.');
+      addScanLog({ status: 'warn', title: 'Camera not ready', text: 'The camera frame was not available yet.', imgData: '' });
+      return;
+    }
+    // Mixed-bulk friendly fallback: no set context => try OCR number/set lookup (confirm before add).
+    if (!contextSet) {
+      setScanStatus('No set context set. Trying to read the card number/set from the photo (confirm before adding)...');
+      if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'No set context: using OCR to read number/set. For best results, set a Set Context.';
+      await runScanCapture(imgData);
+      return;
+    }
     ui.scanBusy = true;
     els.scanCaptureBtn.disabled = true;
     if (els.scanOcrBtn) els.scanOcrBtn.disabled = true;
     const dbLang = els.scanApiLangSelect.value || 'en';
     setScanStatus('Matching card visually against ' + contextSet + '...');
+    if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'Loading/indexing set and comparing capture...';
     try {
-      await matchCaptureToSetContext(imgData, contextSet, dbLang);
-      setScanStatus('Visual match complete. Pick the correct card below.');
+      const ranked = await matchCaptureToSetContext(imgData, contextSet, dbLang);
+      const best = ranked && ranked[0];
+      if (best) {
+        addScanLog({
+          status: 'info',
+          title: 'Visual match: ' + best.name,
+          text: `Top match from ${contextSet.toUpperCase()}: ${best.name} (#${best.localId}, ${best.id}, dist ${best.dist}). Pick the correct card in Matches.`,
+          imgData,
+          meta: { type: 'visual-match', setId: contextSet, bestId: best.id, bestName: best.name }
+        });
+        setScanStatus('Visual match complete. Confirm the correct card in Matches (no auto-add).');
+      } else {
+        addScanLog({ status: 'warn', title: 'No visual matches', text: `No matches returned for ${contextSet}. Check the set ID and photo framing.`, imgData });
+        setScanStatus('No visual matches found. Check the set context and try again.');
+      }
     } catch (err) {
       console.error(err);
-      setScanStatus('Visual match failed: ' + (err.message || err) + '. Try OCR ONLY or manual set+number.');
+      setScanStatus('Visual match failed: ' + (err.message || err));
       if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'Match failed: ' + (err.message || err);
+      addScanLog({ status: 'warn', title: 'Visual match failed', text: String(err.message || err), imgData });
     } finally {
       ui.scanBusy = false;
-      els.scanCaptureBtn.disabled = false;
-      if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
+      els.scanCaptureBtn.disabled = !ui.scanStream;
+      if (els.scanOcrBtn) els.scanOcrBtn.disabled = !ui.scanStream;
     }
   }
 
-  async function runScanCapture() {
+  async function runScanCapture(existingImgData) {
+    if (typeof existingImgData !== 'string') existingImgData = null;
     if (ui.scanBusy) return;
+    if (!ui.scanStream && !existingImgData) {
+      setScanStatus('Starting camera...');
+      await startCamera();
+      if (ui.scanStream) setScanStatus('Camera ready. Align the card, then press OCR again.');
+      return;
+    }
     const cropMode = (els.scanCropSelect ? els.scanCropSelect.value : 'frame');
-    const imgData = captureFrame(cropMode);
-    if (!imgData) { setScanStatus('Camera not ready.'); return; }
+    const imgData = existingImgData || captureFrame(cropMode);
+    if (!imgData) { setScanStatus('Camera not ready.'); addScanLog({ status:'warn', title:'Camera not ready', text:'No frame captured.', imgData:'' }); return; }
     ui.scanBusy = true;
     els.scanCaptureBtn.disabled = true;
+    if (els.scanOcrBtn) els.scanOcrBtn.disabled = true;
     const ocrLang = els.scanLangSelect.value || 'eng';
     const dbLang = els.scanApiLangSelect.value || 'en';
-    setScanStatus('Scanning (' + ocrLang + ')...');
+    setScanStatus('Reading card number/set from photo (OCR)...');
     try {
       let text = await recognizeText(imgData, ocrLang);
       let hints = extractCardHints(text);
@@ -2153,10 +2338,10 @@
           const text2 = await recognizeText(imgData, 'eng');
           const hints2 = extractCardHints(text2);
           if (hints2.setId && hints2.localId) {
-            hints = { ...hints, setId: hints2.setId, localId: hints2.localId };
+            hints = { ...hints, setId: hints2.setId, localId: hints2.localId, numberOnly: hints2.numberOnly || hints.numberOnly };
             text = text + '\n--- eng pass ---\n' + text2;
           } else if (hints2.localId && !hints.localId) {
-            hints = { ...hints, localId: hints2.localId };
+            hints = { ...hints, localId: hints2.localId, numberOnly: hints2.numberOnly || hints.numberOnly };
             text = text + '\n--- eng pass ---\n' + text2;
           } else if (!hints.nameGuess && hints2.nameGuess) {
             hints.nameGuess = hints2.nameGuess;
@@ -2174,7 +2359,7 @@
           const hints3 = extractCardHints(text3);
           if (hints3.setId || hints3.localId || hints3.nameGuess) {
             text = text + '\n--- full frame ---\n' + text3;
-            hints = { ...hints, ...hints3 };
+            hints = { ...hints, ...hints3, numberOnly: hints.numberOnly || hints3.numberOnly };
           } else {
             text = text + '\n--- full frame ---\n' + text3;
           }
@@ -2185,11 +2370,12 @@
       await handleScanResult({ imgData, text, hints, dbLang, ocrLang });
     } catch (err) {
       console.error(err);
-      setScanStatus('Scan failed: ' + (err.message || err));
-      addScanLog({ status: 'warn', title: 'Scan failed', text: String(err.message || err), imgData });
+      setScanStatus('OCR failed: ' + (err.message || err));
+      addScanLog({ status: 'warn', title: 'OCR failed', text: String(err.message || err), imgData });
     } finally {
       ui.scanBusy = false;
-      els.scanCaptureBtn.disabled = false;
+      els.scanCaptureBtn.disabled = !ui.scanStream;
+      if (els.scanOcrBtn) els.scanOcrBtn.disabled = !ui.scanStream;
     }
   }
 
@@ -2232,21 +2418,74 @@
     return base.filter((v, i, a) => v && a.indexOf(v) === i);
   }
 
-  async function resolveCardIdAcrossLangs(setId, localId, preferredLang) {
+  async function lookupCardAcrossLangs(setId, localId, preferredLang) {
     const ids = cardIdVariants(setId, localId);
     const langs = langFallbackOrder(preferredLang);
     let lastErr = null;
     for (const id of ids) {
       for (const lang of langs) {
         try {
-          const p = await addPrintingById(id, lang, 'scan');
-          return { printing: p, id, lang };
+          const detail = await getCardDetail(id, lang);
+          return { detail, id, lang };
         } catch (err) {
           lastErr = err;
         }
       }
     }
     throw lastErr || new Error('Card not found');
+  }
+
+  async function resolveCardIdAcrossLangs(setId, localId, preferredLang, source = 'scan') {
+    const { detail, id, lang } = await lookupCardAcrossLangs(setId, localId, preferredLang);
+    const p = ensurePrintingFromDetail(detail, source, { markOwned: true, lang });
+    return { printing: p, id, lang };
+  }
+
+  function renderCandidateCard(card, lang, sourceLabel) {
+    const inColl = !!(store.printings[card.id] && isOwnedPrinting(store.printings[card.id]));
+    const img = cardImage(card);
+    return `
+      <div class="scan-match-card is-best">
+        ${img ? `<img class="scan-match-img" src="${esc(img)}" alt="${esc(card.name)}" loading="lazy" />` : ''}
+        <div class="scan-match-name">${esc(card.name || 'Unknown')}</div>
+        <div class="scan-match-sub">${esc(card.set?.name || card.set?.id || '')} #${esc(card.localId || '?')}</div>
+        <div class="scan-match-score">${esc(sourceLabel || 'candidate')}</div>
+        <div class="scan-match-actions">
+          <button class="mini-btn primary" id="scanConfirmAddBtn" data-id="${esc(card.id)}" data-lang="${esc(lang || 'en')}">${inColl ? 'ADD +1' : 'ADD THIS CARD'}</button>
+          ${inColl ? '<span class="badge badge-owned">OWNED</span>' : ''}
+        </div>
+      </div>`;
+  }
+
+  async function showLookupCandidate(detail, lang, sourceLabel, imgData) {
+    const card = normalizeCard(detail, lang);
+    if (els.scanMatches) {
+      els.scanMatches.innerHTML = renderCandidateCard(card, lang, sourceLabel);
+      const btn = document.getElementById('scanConfirmAddBtn');
+      if (btn) btn.addEventListener('click', async () => {
+        btn.disabled = true; btn.textContent = '...';
+        try {
+          const p = await addPrintingById(card.id, lang, 'scan-confirmed');
+          btn.textContent = 'ADDED';
+          addScanLog({ status: 'good', title: 'Added: ' + (p?.name || card.name), text: `${p?.set?.name || card.set?.name || ''} #${p?.localId || card.localId} (${String(lang).toUpperCase()}, ${card.id})`, imgData: p?.image || imgData || '' });
+          setScanStatus('Added ' + (p?.name || card.name) + '.');
+          refreshAfterChange();
+        } catch (err) {
+          console.error(err);
+          btn.textContent = 'ERR';
+          btn.disabled = false;
+          addScanLog({ status: 'warn', title: 'Add failed', text: String(err.message || err), imgData: imgData || '' });
+        }
+      });
+    }
+    setScanStatus(`Found ${card.name} (${card.set?.name || card.set?.id || ''} #${card.localId}). Confirm before adding.`);
+    addScanLog({ status: 'info', title: 'Match found: ' + card.name, text: `${card.set?.name || ''} #${card.localId} (${String(lang).toUpperCase()}, ${card.id}) — confirm to add.`, imgData: imgData || '' , meta: { type: 'candidate', bestId: card.id, bestName: card.name }});
+  }
+
+  function looksLikeSetId(s) {
+    const v = String(s || '').trim().toLowerCase();
+    // TCGdex-ish set ids: base1, sv2a, swsh10, ex15, dp1, hgss1, etc.
+    return /^[a-z]{1,5}[0-9]{0,3}[a-z]{0,2}$/.test(v);
   }
 
   async function handleScanResult({ imgData, text, hints, dbLang }) {
@@ -2257,50 +2496,84 @@
     }
     // Also try to extract a bare number if context set is provided and nothing found
     if (!hints.setId && !hints.localId && contextSet) {
-      const m = String(text || '').match(/\b(\d{1,3})\s*\/\s*\d{1,3}\b/) || String(text || '').match(/\b(\d{2,3})\b/);
+      const m = String(text || '').match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\b/) || String(text || '').match(/\b(\d{2,3})\b/);
       if (m) { hints.setId = contextSet; hints.localId = m[1]; }
     }
 
-    // 1) If we found set+number, try direct resolve (best for non-English cards)
+    // 1) Number but no set: ask user (no guessing)
     if (!hints.setId && hints.localId) {
-      setScanStatus('Found card number ' + hints.localId + ' but no set ID. Set "Set context" (e.g. sv2a) or enter set+number manually.');
-      addScanLog({ status: 'info', title: 'Number found: ' + hints.localId, text: 'No set ID detected. Set a scan context set or type set+number manually.', imgData });
-      // continue to name guess as extra attempt
+      setScanStatus('Found card number ' + hints.localId + ' but no set. Type the set ID (e.g. sv2a) in Set Context, or enter "set-number" in Settings.');
+      addScanLog({ status: 'info', title: 'Number found: ' + hints.localId, text: 'No set ID detected. Set Set Context (e.g. sv2a) or type set-number manually, then scan again.', imgData });
+      pulseSetContext();
+      return;
     }
+
+    // 2) If we found set+number, LOOK UP (do not auto-add) and require confirmation
     if (hints.setId && hints.localId) {
-      setScanStatus('Found ' + hints.setId + '-' + hints.localId + '. Resolving across languages...');
+      if (!looksLikeSetId(hints.setId)) {
+        setScanStatus('Ignored uncertain set code "' + hints.setId + '". Type set+number manually (e.g. sv2a-25).');
+        addScanLog({ status: 'warn', title: 'Uncertain set code', text: `OCR guessed "${hints.setId}-${hints.localId}" but that doesn't look like a real set ID. Enter set+number manually.`, imgData });
+        return;
+      }
+      setScanStatus('Found ' + hints.setId + '-' + hints.localId + '. Looking up (confirm before adding)...');
       try {
-        const { printing: p, id, lang } = await resolveCardIdAcrossLangs(hints.setId, hints.localId, dbLang);
-        addScanLog({ status: 'good', title: 'Added: ' + p.name, text: (p.set?.name || hints.setId) + ' #' + p.localId + ' (' + lang.toUpperCase() + ', ' + id + ')', imgData });
-        setScanStatus('Added ' + p.name + ' (' + id + ', ' + lang.toUpperCase() + ').');
-        refreshAfterChange();
+        const { detail, id, lang } = await lookupCardAcrossLangs(hints.setId, hints.localId, dbLang);
+        await showLookupCandidate(detail, lang, `OCR ${hints.setId}-${hints.localId} → ${id}`, imgData);
         return;
       } catch (err) {
-        addScanLog({ status: 'warn', title: 'Found ' + hints.setId + '-' + hints.localId + ' but lookup failed', text: 'Try manual add, a different DB language, or check the set ID.', imgData });
+        addScanLog({ status: 'warn', title: 'Lookup failed: ' + hints.setId + '-' + hints.localId, text: 'Could not resolve that set+number. Check set ID/number or try a different DB language.', imgData });
         setScanStatus('OCR found ' + hints.setId + '-' + hints.localId + ' but lookup failed. Try manual set+number or a different DB language.');
         // fall through to name guess
       }
     }
 
-    // 2) Try name guess search
+    // 3) Try name guess search (never auto-add)
     if (hints.nameGuess) {
-      setScanStatus(`Searching by name: "${hints.nameGuess}"...`);
+      setScanStatus(`Searching by name: "${hints.nameGuess}" (confirm before adding)...`);
       const langsToTry = langFallbackOrder(dbLang);
       for (const lang of langsToTry) {
         try {
           const results = await searchCardsByName(hints.nameGuess, lang);
           const list = Array.isArray(results) ? results : [];
           if (list.length === 1) {
-            const p = await addPrintingById(list[0].id, lang, 'scan-name');
-            addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `Matched by name "${hints.nameGuess}" (${lang.toUpperCase()})`, imgData });
-            setScanStatus(`Added ${p.name} (name match, ${lang.toUpperCase()}).`);
-            refreshAfterChange();
+            const detail = await getCardDetail(list[0].id, lang);
+            await showLookupCandidate(detail, lang, `Name match "${hints.nameGuess}"`, imgData);
             return;
           } else if (list.length > 1) {
-            addScanLog({ status: 'info', title: `Name match: "${hints.nameGuess}"`, text: `${list.length} candidates (${lang.toUpperCase()}). Use Library search to pick the exact printing.`, imgData });
-            setScanStatus(`Found ${list.length} candidates for "${hints.nameGuess}". Use Library to pick exact printing.`);
-            els.librarySearchInput.value = hints.nameGuess;
-            els.libraryLangSelect.value = lang;
+            // Show top candidates as visual-match-style choices (no auto-add)
+            const top = list.slice(0, 8);
+            const details = [];
+            for (const r of top) {
+              try { details.push(normalizeCard(await getCardDetail(r.id, lang), lang)); } catch (_) { /* skip */ }
+            }
+            if (details.length && els.scanMatches) {
+              els.scanMatches.innerHTML = details.map((card, i) => {
+                const inColl = !!(store.printings[card.id] && isOwnedPrinting(store.printings[card.id]));
+                const img = cardImage(card);
+                return `
+                  <div class="scan-match-card ${i === 0 ? 'is-best' : ''}">
+                    ${img ? `<img class="scan-match-img" src="${esc(img)}" alt="${esc(card.name)}" loading="lazy" />` : ''}
+                    <div class="scan-match-name">${esc(card.name || 'Unknown')}</div>
+                    <div class="scan-match-sub">${esc(card.set?.name || '')} #${esc(card.localId || '?')}</div>
+                    <div class="scan-match-score">name match</div>
+                    <div class="scan-match-actions">
+                      <button class="mini-btn primary scan-name-add" data-id="${esc(card.id)}" data-lang="${esc(lang)}">${inColl ? 'ADD +1' : 'ADD'}</button>
+                    </div>
+                  </div>`;
+              }).join('');
+              $$('.scan-name-add', els.scanMatches).forEach(btn => btn.addEventListener('click', async () => {
+                const id = btn.getAttribute('data-id'); const l = btn.getAttribute('data-lang') || lang;
+                btn.disabled = true; btn.textContent = '...';
+                try {
+                  const p = await addPrintingById(id, l, 'scan-name-confirmed');
+                  btn.textContent = 'ADDED';
+                  addScanLog({ status: 'good', title: 'Added: ' + (p?.name || id), text: `${p?.set?.name || ''} #${p?.localId || ''} (${l.toUpperCase()})`, imgData: p?.image || imgData || '' });
+                  refreshAfterChange();
+                } catch (err) { console.error(err); btn.textContent = 'ERR'; btn.disabled = false; }
+              }));
+            }
+            addScanLog({ status: 'info', title: `Name candidates: "${hints.nameGuess}"`, text: `${list.length} candidates (${lang.toUpperCase()}). Pick the right one from Matches.`, imgData });
+            setScanStatus(`Found ${list.length} candidates for "${hints.nameGuess}". Pick the correct one (no auto-add).`);
             return;
           }
         } catch (err) {
@@ -2309,20 +2582,22 @@
       }
     }
 
-    // 3) Nothing resolved
+    // 4) Nothing resolved
     addScanLog({ status: 'warn', title: 'Could not identify card', text: hints.raw ? `OCR: ${hints.raw.slice(0, 140)}` : 'No text detected. Try manual set+number.', imgData });
-    setScanStatus('Could not identify card. For Korean cards, manual set ID + number is most reliable (e.g. sv2a 002).');
+    setScanStatus('Could not identify card. Best fallback: type set+number (e.g. sv2a-25) in Settings → Manual.');
   }
 
-  function addScanLog({ status, title, text, imgData }) {
-    const entry = { id: uid(), status, title, text, imgData: imgData || '', ts: now() };
-    // prepend
+  async function addScanLog({ status, title, text, imgData, meta }) {
+    const entry = { id: uid(), status: status || 'info', title: title || '', text: text || '', imgData: '', meta: meta || null, ts: now() };
     const list = getScanLog();
     list.unshift(entry);
-    // cap
-    while (list.length > 20) list.pop();
+    while (list.length > 24) list.pop();
+    // Store a small thumbnail to avoid localStorage quota bloat on phones.
+    try { entry.imgData = await makeThumbnail(imgData || '', 160, 0.68); } catch { entry.imgData = ''; }
+    // update stored entry (it’s the same object reference in list)
     saveScanLog(list);
     renderScanLog();
+    return entry;
   }
 
   function getScanLog() {
@@ -2338,19 +2613,49 @@
   function clearScanLog() { saveScanLog([]); renderScanLog(); }
   function renderScanLog() {
     const list = getScanLog();
+    if (!els.scanLogList) return;
     if (!list.length) {
       els.scanLogList.innerHTML = '<div class="empty-note small">No scans yet.</div>';
       return;
     }
-    els.scanLogList.innerHTML = list.map(e => `
-      <div class="scan-log-entry ${esc(e.status || 'info')}">
-        ${e.imgData ? `<img class="scan-log-thumb" src="${e.imgData}" alt="" />` : ''}
-        <div class="scan-log-meta">
-          <div class="scan-log-title">${esc(e.title || '')}</div>
-          <div class="scan-log-text">${esc(e.text || '')}</div>
-        </div>
-      </div>
-    `).join('');
+    els.scanLogList.innerHTML = list.map(e => {
+      const status = e.status || 'info';
+      const label = status === 'good' ? 'OK' : status === 'warn' ? 'ERR' : 'INFO';
+      const safeTitle = esc(e.title || 'Scan');
+      if (status === 'warn' && !e.imgData) {
+        return `
+          <button type="button" class="scan-feed-item is-warn" data-scan-id="${esc(e.id)}" title="${safeTitle}">
+            <div class="scan-feed-error">
+              <div class="scan-feed-error-icon">!</div>
+              <div class="scan-feed-error-label">ERROR</div>
+            </div>
+            <span class="scan-feed-badge">${label}</span>
+          </button>`;
+      }
+      if (e.imgData) {
+        return `
+          <button type="button" class="scan-feed-item ${status === 'good' ? 'is-good' : status === 'warn' ? 'is-warn' : 'is-info'}" data-scan-id="${esc(e.id)}" title="${safeTitle}">
+            <img src="${e.imgData}" alt="${safeTitle}" loading="lazy" />
+            <span class="scan-feed-badge">${label}</span>
+          </button>`;
+      }
+      return `
+        <button type="button" class="scan-feed-item ${status === 'good' ? 'is-good' : status === 'warn' ? 'is-warn' : 'is-info'}" data-scan-id="${esc(e.id)}" title="${safeTitle}">
+          <div class="scan-feed-error" style="background:#ece8d8;color:#5a5a4a;">
+            <div class="scan-feed-error-icon" style="background:#6078a0;border-color:#3a4a70;">i</div>
+            <div class="scan-feed-error-label" style="color:#4a5a6a;">INFO</div>
+          </div>
+          <span class="scan-feed-badge">${label}</span>
+        </button>`;
+    }).join('');
+
+    els.scanLogList.querySelectorAll('[data-scan-id]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-scan-id');
+        const entry = list.find(x => x.id === id);
+        if (entry) openScanDetail(entry);
+      });
+    });
   }
 
   async function runScanManual() {
@@ -2407,6 +2712,20 @@
     els.scanManualBtn.addEventListener('click', runScanManual);
     els.scanManualInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runScanManual(); });
     els.scanClearBtn.addEventListener('click', clearScanLog);
+
+    if (els.scanSettingsBtn) els.scanSettingsBtn.addEventListener('click', openScanSettings);
+    if (els.scanSettingsCloseBtn) els.scanSettingsCloseBtn.addEventListener('click', closeScanSettings);
+    if (els.scanSettingsBackdrop) els.scanSettingsBackdrop.addEventListener('click', closeScanSettings);
+    const manualShortcut = document.getElementById('scanManualShortcutBtn');
+    if (manualShortcut) manualShortcut.addEventListener('click', () => { openScanSettings(); setTimeout(() => { try { els.scanManualInput?.focus(); } catch(_){} }, 60); });
+    if (els.scanDetailCloseBtn) els.scanDetailCloseBtn.addEventListener('click', closeScanDetail);
+    if (els.scanDetailBackdrop) els.scanDetailBackdrop.addEventListener('click', closeScanDetail);
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (els.scanDetailModal && !els.scanDetailModal.classList.contains('hidden')) { closeScanDetail(); return; }
+      if (els.scanSettingsModal && !els.scanSettingsModal.classList.contains('hidden')) { closeScanSettings(); return; }
+    });
   }
 
   // -------------------- EXPORT / IMPORT --------------------

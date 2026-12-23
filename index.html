@@ -350,7 +350,7 @@
                   <span class="pd-card-head-sub">search &amp; add cards</span>
                 </div>
                 <div class="pd-card-body">
-                  <p class="help-text">Search by Pokémon name, then add the printings you own. Use the camera lens button (top-left) to scan a card.</p>
+                  <p class="help-text">Search by Pokémon name to open its variant catalogue. Only unique ability variants are shown (earliest print). Reprints/art variants with the same abilities count as the same variant.</p>
                   <div class="toolbar">
                     <div class="toolbar-left toolbar-grow">
                       <input class="pd-input" id="librarySearchInput" type="search" placeholder="Search Pokémon name (e.g. Pikachu, Eevee)..." />
@@ -490,33 +490,14 @@
                 <span class="scanner-lens-dot"></span>
                 CARD SCANNER
               </div>
-              <button class="pd-btn pd-btn-small pd-btn-dark" id="scannerCloseBtn" type="button">CLOSE</button>
-            </div>
-            <div class="scanner-drawer-body">
-              <div class="scanner-controls scanner-controls-top">
-                <select class="pd-select" id="scanLangSelect" title="Scan language">
-                  <option value="eng">OCR: English</option>
-                  <option value="kor">OCR: Korean</option>
-                  <option value="jpn">OCR: Japanese</option>
-                  <option value="chi_tra">OCR: Chinese (Trad)</option>
-                  <option value="eng+kor" selected>OCR: English+Korean</option>
-                  <option value="eng+jpn">OCR: English+Japanese</option>
-                </select>
-                <select class="pd-select" id="scanApiLangSelect" title="TCGdex language">
-                  <option value="en">Card DB: English</option>
-                  <option value="ko">Card DB: Korean</option>
-                  <option value="ja">Card DB: Japanese</option>
-                  <option value="zh-tw">Card DB: Chinese (TW)</option>
-                </select>
-                <input class="pd-input" id="scanSetContext" type="text" placeholder="Set context (e.g. sv2a)" style="max-width:180px;" title="If set, number-only scans resolve in this set" />
-                <select class="pd-select" id="scanCropSelect" title="Capture area">
-                  <option value="frame" selected>Crop: Card frame</option>
-                  <option value="full">Crop: Full frame</option>
-                </select>
+              <div class="scanner-head-actions">
+                <button class="pd-btn pd-btn-small" id="scanSettingsBtn" type="button" aria-haspopup="dialog" aria-controls="scanSettingsModal">SETTINGS</button>
+                <button class="pd-btn pd-btn-small pd-btn-dark" id="scannerCloseBtn" type="button">CLOSE</button>
               </div>
-              <p class="help-text">Set a <strong>Set context</strong> for best results (Korean releases match Japanese sets). Use <strong>Match by image</strong> for visual matching (no OCR) or <strong>Scan OCR</strong> to read the number.</p>
+            </div>
 
-              <div class="scanner-viewport-wrap">
+            <div class="scanner-drawer-body scanner-compact">
+              <div class="scanner-main-grid">
                 <div class="scanner-camera-col">
                   <div class="scanner-viewport" id="scannerViewport">
                     <video id="scanVideo" class="scan-video" autoplay playsinline muted></video>
@@ -533,42 +514,108 @@
                   </div>
                   <div class="scanner-capture-bar">
                     <button class="pd-btn pd-btn-dark" id="scanStartBtn" type="button">START</button>
-                    <button class="pd-btn pd-btn-primary scan-capture-main" id="scanCaptureBtn" type="button" disabled>CAPTURE &amp; MATCH</button>
-                    <button class="pd-btn" id="scanOcrBtn" type="button" disabled>OCR ONLY</button>
+                    <button class="pd-btn pd-btn-primary scan-capture-main" id="scanCaptureBtn" type="button">CAPTURE</button>
+                    <button class="pd-btn" id="scanOcrBtn" type="button" title="OCR fallback">OCR</button>
                     <button class="pd-btn pd-btn-dark" id="scanStopBtn" type="button" disabled>STOP</button>
                   </div>
                 </div>
-                <div class="scan-side-hint">
-                  <div class="scan-side-hint-title">SCAN TIPS</div>
-                  <ul>
-                    <li>Fill the card frame</li>
-                    <li>Keep it flat &amp; bright</li>
-                    <li><strong>Best:</strong> set context + CAPTURE &amp; MATCH (visual, no OCR)</li>
-                    <li>For Korean cards, use the matching Japanese set ID</li>
-                    <li>OCR is fallback only</li>
-                  </ul>
-                  <div class="scan-match-status" id="scanMatchStatus"></div>
+
+                <div class="scanner-side-col">
+                  <div class="scan-context-row">
+                    <label class="pd-label scan-context-label" for="scanSetContext">SET CONTEXT (OPTIONAL)</label>
+                    <input class="pd-input" id="scanSetContext" type="text" placeholder="e.g. sv2a (helps visual match / mixed-set bulk)" autocomplete="off" spellcheck="false" />
+                  </div>
+
+                  <div class="scan-status-panel">
+                    <div class="scan-status-line" id="scanStatus">Ready. Press CAPTURE to scan (no set needed). Add a Set Context for faster visual matching.</div>
+                    <div class="scan-match-status" id="scanMatchStatus"></div>
+                  </div>
+
+                  <button class="pd-btn pd-btn-small scan-manual-shortcut" id="scanManualShortcutBtn" type="button">TYPE SET + NUMBER</button>
+
+                  <div class="scan-feed-block">
+                    <div class="scan-feed-head">
+                      <span class="scan-feed-title">SCAN FEED</span>
+                      <button class="scan-feed-clear" id="scanClearBtn" type="button">CLEAR</button>
+                    </div>
+                    <div class="scan-feed" id="scanLogList" aria-live="polite">
+                      <div class="empty-note small">No scans yet.</div>
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div class="scan-matches" id="scanMatches"></div>
-              <details class="scan-ocr-details">
-                <summary class="scan-ocr-summary">Show last OCR text</summary>
-                <pre class="scan-ocr-text" id="scanOcrText">(none)</pre>
-              </details>
 
-              <div class="manual-add-row">
-                <input class="pd-input" id="scanManualInput" type="text" placeholder="Manual: name or set-number (e.g. sv2a-001)" />
-                <button class="pd-btn" id="scanManualBtn" type="button">RESOLVE</button>
-              </div>
-              <div class="search-status" id="scanStatus"></div>
-
-              <div class="scan-log">
-                <div class="scan-log-head">
-                  <h3 class="detail-section-title">SCAN LOG</h3>
-                  <button class="pd-btn pd-btn-small pd-btn-dark" id="scanClearBtn" type="button">CLEAR</button>
+              <div class="scan-matches-block">
+                <div class="scan-matches-head">
+                  <span class="scan-feed-title">MATCHES</span>
+                  <span class="scan-matches-hint">Tap a match to add it</span>
                 </div>
-                <div class="scan-log-list" id="scanLogList">
-                  <div class="empty-note small">No scans yet.</div>
+                <div class="scan-matches" id="scanMatches">
+                  <div class="empty-note small">Visual matches appear here.</div>
+                </div>
+              </div>
+
+              <!-- Settings modal -->
+              <div class="scan-modal hidden" id="scanSettingsModal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="scanSettingsTitle">
+                <div class="scan-modal-backdrop" id="scanSettingsBackdrop"></div>
+                <div class="scan-modal-card">
+                  <div class="scan-modal-head">
+                    <div class="scan-modal-title" id="scanSettingsTitle">SCANNER SETTINGS</div>
+                    <button class="pd-btn pd-btn-small pd-btn-dark" id="scanSettingsCloseBtn" type="button">DONE</button>
+                  </div>
+                  <div class="scan-modal-body">
+                    <label class="pd-label" for="scanApiLangSelect">CARD DATABASE LANGUAGE</label>
+                    <select class="pd-select" id="scanApiLangSelect">
+                      <option value="en">English</option>
+                      <option value="ko">Korean</option>
+                      <option value="ja">Japanese</option>
+                      <option value="zh-tw">Chinese (TW)</option>
+                    </select>
+
+                    <label class="pd-label" for="scanLangSelect">OCR LANGUAGE (FALLBACK)</label>
+                    <select class="pd-select" id="scanLangSelect">
+                      <option value="eng">English</option>
+                      <option value="kor">Korean</option>
+                      <option value="jpn">Japanese</option>
+                      <option value="chi_tra">Chinese (Trad)</option>
+                      <option value="eng+kor" selected>English + Korean</option>
+                      <option value="eng+jpn">English + Japanese</option>
+                    </select>
+
+                    <label class="pd-label" for="scanCropSelect">CAPTURE CROP</label>
+                    <select class="pd-select" id="scanCropSelect">
+                      <option value="frame" selected>Card frame (recommended)</option>
+                      <option value="full">Full camera frame</option>
+                    </select>
+
+                    <div class="scan-modal-divider"></div>
+
+                    <label class="pd-label" for="scanManualInput">MANUAL ADD / RESOLVE</label>
+                    <div class="manual-add-row scan-modal-manual">
+                      <input class="pd-input" id="scanManualInput" type="text" placeholder="Name or set-number (e.g. sv2a-001)" autocomplete="off" />
+                      <button class="pd-btn" id="scanManualBtn" type="button">RESOLVE</button>
+                    </div>
+                    <p class="help-text scan-settings-help">Mixed bulk tip: scan without a set context to read number/set (confirm before adding). If you know the set, enter Set Context for visual matching. For Korean cards use the matching Japanese set ID.</p>
+
+                    <details class="scan-ocr-details">
+                      <summary class="scan-ocr-summary">Last OCR text (debug)</summary>
+                      <pre class="scan-ocr-text" id="scanOcrText">(none)</pre>
+                    </details>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Scan detail modal (opened by clicking a feed item) -->
+              <div class="scan-modal hidden" id="scanDetailModal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="scanDetailTitle">
+                <div class="scan-modal-backdrop" id="scanDetailBackdrop"></div>
+                <div class="scan-modal-card scan-modal-card-wide">
+                  <div class="scan-modal-head">
+                    <div class="scan-modal-title" id="scanDetailTitle">SCAN DETAILS</div>
+                    <button class="pd-btn pd-btn-small pd-btn-dark" id="scanDetailCloseBtn" type="button">CLOSE</button>
+                  </div>
+                  <div class="scan-modal-body" id="scanDetailBody">
+                    <div class="empty-note">No scan selected.</div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -595,5 +642,6 @@
   <script src="app.js"></script>
 </body>
 </html>
+
 
 
