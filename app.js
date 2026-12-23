@@ -1466,27 +1466,15 @@
     const num = String(els.manualNumInput.value || '').trim();
     const lang = els.manualLangSelect.value || 'en';
     if (!setId || !num) { els.manualAddStatus.textContent = 'Enter both set ID and card number.'; return; }
-    const cardId = `${setId}-${num}`;
-    els.manualAddStatus.textContent = `Looking up ${cardId} (${lang.toUpperCase()})...`;
+    els.manualAddStatus.textContent = 'Looking up ' + setId + '-' + num + ' across languages...';
     try {
-      const p = await addPrintingById(cardId, lang, 'manual');
-      els.manualAddStatus.textContent = `Added: ${p.name} (${p.set?.name || setId} #${p.localId}) [${lang.toUpperCase()}]`;
+      const { printing: p, id, lang: usedLang } = await resolveCardIdAcrossLangs(setId, num, lang);
+      els.manualAddStatus.textContent = 'Added: ' + p.name + ' (' + (p.set?.name || setId) + ' #' + p.localId + ') [' + usedLang.toUpperCase() + ', ' + id + ']';
       els.manualNumInput.value = '';
       refreshAfterChange();
     } catch (err) {
       console.error(err);
-      // Try English fallback if non-en failed
-      if (lang !== 'en') {
-        try {
-          els.manualAddStatus.textContent = `Not found in ${lang.toUpperCase()}, trying EN...`;
-          const p = await addPrintingById(cardId, 'en', 'manual');
-          els.manualAddStatus.textContent = `Added (EN): ${p.name} (${p.set?.name || setId} #${p.localId})`;
-          els.manualNumInput.value = '';
-          refreshAfterChange();
-          return;
-        } catch (_) { /* fall through */ }
-      }
-      els.manualAddStatus.textContent = `Could not find card "${cardId}". Check set ID and number.`;
+      els.manualAddStatus.textContent = 'Could not find "' + setId + '-' + num + '". Tried ' + lang.toUpperCase() + '/EN/JA/KO/ZH-TW. Check set ID and number.';
     }
   }
 
@@ -1495,13 +1483,22 @@
     const setId = String(els.setBrowseInput.value || '').trim().toLowerCase();
     const lang = els.setBrowseLangSelect.value || 'en';
     if (!setId) { els.setBrowseStatus.textContent = 'Enter a set ID.'; return; }
-    els.setBrowseStatus.textContent = `Loading set ${setId} (${lang.toUpperCase()})...`;
+    els.setBrowseStatus.textContent = 'Loading set ' + setId + ' (' + lang.toUpperCase() + ')...';
     els.setBrowseResults.innerHTML = '';
     try {
-      const setData = await getSet(setId, lang);
-      const cards = Array.isArray(setData.cards) ? setData.cards : [];
+      let usedLang = lang;
+      let setData = await getSet(setId, lang);
+      let cards = Array.isArray(setData.cards) ? setData.cards : [];
+      if (!cards.length && lang !== 'en') {
+        els.setBrowseStatus.textContent = 'No cards in ' + lang.toUpperCase() + ' for "' + setId + '", trying EN...';
+        try {
+          const enData = await getSet(setId, 'en');
+          const enCards = Array.isArray(enData.cards) ? enData.cards : [];
+          if (enCards.length) { setData = enData; cards = enCards; usedLang = 'en'; }
+        } catch (_) { /* keep original */ }
+      }
       if (!cards.length) {
-        els.setBrowseStatus.textContent = `Set "${setId}" loaded but has no cards.`;
+        els.setBrowseStatus.textContent = 'Set "' + setId + '" loaded but has no cards in TCGdex for ' + lang.toUpperCase() + (lang !== 'en' ? ' or EN' : '') + '.';
         return;
       }
       // Count owned
@@ -1517,7 +1514,7 @@
           </div>
           <div class="set-browse-progress">${ownedCount}/${total} owned</div>
         </div>
-        ${cards.map(card => renderSetBrowseRow(card, lang, setData)).join('')}
+        ${cards.map(card => renderSetBrowseRow(card, usedLang, setData)).join('')}
       `;
 
       $$('.set-add-btn', els.setBrowseResults).forEach(btn => {
