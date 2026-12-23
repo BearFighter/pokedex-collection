@@ -105,8 +105,7 @@ Name and art normally decide a scan; text and number stages only run when the to
 
 ### Capture
 - The alignment frame is mapped to video pixels through the real DOM rects and the `object-fit: cover` transform.
-- Captures are tightened onto the card: edge map -> connected components -> convex hull -> minimum-area rotated rectangle (document-scanner pipeline), then cropped upright. Falls back to the alignment frame when no card-shaped rectangle is found.
-- Projection-profile deskew straightens residual rotation before OCR.
+- Captures are tightened onto the card only when a confident card-shaped rectangle is found (edge map -> connected components -> convex hull -> minimum-area rotated rectangle, cropped upright). In the camera path the box must cover at least half the guide; otherwise the guide crop is used unchanged - a wrong crop is worse than none.
 - A capture quality gate rejects dark/blown-out/blurry/empty frames with explicit reasons.
 
 ### Strictness

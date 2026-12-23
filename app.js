@@ -2675,8 +2675,9 @@
   // artwork descriptor and the OCR bands see a straight, centred card.
   function cardCanvasFrom(source, opts = {}) {
     const det = detectCardBox(source);
+    const minArea = Number(opts.minArea) || 0.25;
     const cardLike = det && det.aspect > 0.60 && det.aspect < 0.85;
-    if (det && cardLike && det.score > 0.35 && det.areaFrac > 0.25) {
+    if (det && cardLike && det.score > 0.35 && det.areaFrac > minArea) {
       const W = source.width, H = source.height;
       const rw = Math.max(8, Math.round(det.rect.w * W));
       const rh = Math.max(8, Math.round(det.rect.h * H));
@@ -2698,65 +2699,6 @@
       return { canvas: out, used: 'alignment frame', box: det };
     }
     return { canvas: source, used: 'full frame', box: det };
-  }
-
-  // Projection-profile deskew: rotate by the angle that makes text lines
-  // sharpest horizontally. Without this, a card held at an angle OCRs to mush.
-  function deskewCanvas(source, maxAngle = 20) {
-    const w = source.width, h = source.height;
-    const small = makeCanvas(120, Math.round(h * 120 / w));
-    const sctx = canvasCtx(small);
-    sctx.drawImage(source, 0, 0, small.width, small.height);
-    const base = sctx.getImageData(0, 0, small.width, small.height);
-    const grayAt = (buf, ww, hh, angleDeg) => {
-      // render the grayscale buffer rotated by angle, return horizontal projection variance
-      const rad = angleDeg * Math.PI / 180;
-      const cos = Math.cos(rad), sin = Math.sin(rad);
-      const proj = new Float64Array(hh);
-      for (let y = 0; y < hh; y++) {
-        for (let x = 0; x < ww; x++) {
-          const i = (y * ww + x) * 4;
-          const g = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
-          const dx = x - ww / 2, dy = y - hh / 2;
-          const nx = Math.round(dx * cos - dy * sin + ww / 2);
-          const ny = Math.round(dx * sin + dy * cos + hh / 2);
-          if (nx < 0 || ny < 0 || nx >= ww || ny >= hh) continue;
-          proj[ny] += g;
-        }
-      }
-      let mean = 0;
-      for (const v of proj) mean += v;
-      mean /= hh;
-      let vsum = 0;
-      for (const v of proj) vsum += (v - mean) * (v - mean);
-      return vsum / hh;
-    };
-    let bestAngle = 0, bestScore = -1;
-    for (let a = -maxAngle; a <= maxAngle; a += 2) {
-      const score = grayAt(base.data, small.width, small.height, a);
-      if (score > bestScore) { bestScore = score; bestAngle = a; }
-    }
-    if (!bestAngle) return source;
-    const rad = bestAngle * Math.PI / 180;
-    const cos = Math.abs(Math.cos(rad)), sin = Math.abs(Math.sin(rad));
-    const outW = Math.round(w * cos + h * sin);
-    const outH = Math.round(w * sin + h * cos);
-    const pad = Math.round(Math.max(outW, outH) * 0.06);
-    const out = makeCanvas(outW + 2 * pad, outH + 2 * pad);
-    const ctx = canvasCtx(out);
-    ctx.fillStyle = '#1a1a1a';
-    ctx.fillRect(0, 0, out.width, out.height);
-    ctx.translate(out.width / 2, out.height / 2);
-    ctx.rotate(rad);
-    ctx.drawImage(source, -w / 2, -h / 2);
-    // Re-tighten: rotation adds background around the card.
-    const rebox = detectCardBox(out);
-    if (rebox && rebox.score > 0.35 && rebox.w * rebox.h > 0.25) {
-      const c = makeCanvas(rebox.w * out.width, rebox.h * out.height);
-      canvasCtx(c).drawImage(out, rebox.x * out.width, rebox.y * out.height, c.width, c.height, 0, 0, c.width, c.height);
-      return c;
-    }
-    return out;
   }
 
   // ---- catalog index ----------------------------------------------------------
@@ -3075,17 +3017,22 @@
     let nameStage;
     try {
       const attempts = [];
-      const bands = [NAME_BAND, { left: 0.02, top: 0.02, right: 0.20, bottom: 0.83 }];
+      // Two bands: the classic title strip, then a taller safety band that
+      // still contains the name when the card sits low/high in the frame.
+      const bands = [
+        { rel: NAME_BAND, psm: 7 },
+        { rel: { left: 0.02, top: 0.0, right: 0.22, bottom: 0.72 }, psm: 6 },
+      ];
       let good = false;
-      for (const bandRel of bands) {
+      for (const { rel, psm } of bands) {
         for (const invert of [false, true]) {
-          const band = cropRegion(cardCanvas, bandRel, 110);
+          const band = cropRegion(cardCanvas, rel, 110);
           preprocessForOcr(band, { invert });
-          const ocr = await scanOcrCanvas(band, { psm: 7, whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789' .&:-" });
+          const ocr = await scanOcrCanvas(band, { psm, whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789' .&:-" });
           const cleaned = scanCleanName(ocr.text);
           const matches = scanFuzzyNames(cleaned);
           attempts.push({ invert, ocr, cleaned, matches, best: matches[0] || null });
-          if (matches[0] && matches[0].score >= 0.85) { good = true; break; }
+          if (matches[0] && matches[0].score >= 0.8) { good = true; break; }
         }
         if (good) break;
       }
@@ -3131,10 +3078,11 @@
     }
     report.art = artStage;
 
+    const byStrength = (a, b) => (b.total - a.total) || (b.art - a.art);
     let ranked = [...candidates.values()].map(c => ({ ...c, card: index.byId.get(c.id), total: 0 }))
       .filter(c => c.card)
       .map(c => ({ ...c, total: scanTotal(c) }))
-      .sort((a, b) => b.total - a.total);
+      .sort(byStrength);
 
     // Two printings of the same artwork (e.g. Base Set vs Base Set 2) can tie
     // on art forever; that is exactly when the later stages must run.
@@ -3185,7 +3133,7 @@
             return next;
           });
         }
-        ranked = ranked.map(c => ({ ...c, total: scanTotal(c) })).sort((a, b) => b.total - a.total);
+        ranked = ranked.map(c => ({ ...c, total: scanTotal(c) })).sort(byStrength);
         textStage = {
           raw: ocr.text,
           hitCards: [...hitsByCard.entries()].filter(([, h]) => h.hits.length).map(([id, h]) => ({ id, hits: h.hits })),
@@ -3245,7 +3193,7 @@
         numberStage = { error: String(err.message || err) };
       }
       report.number = numberStage;
-      ranked = ranked.map(c => ({ ...c, total: scanTotal(c) })).sort((a, b) => b.total - a.total);
+      ranked = ranked.map(c => ({ ...c, total: scanTotal(c) })).sort(byStrength);
     } else {
       report.number = { skipped: 'already decisive' };
     }
@@ -3279,7 +3227,8 @@
         kind: 'low-confidence',
         report,
         ranked: ranked.slice(0, 8),
-        message: `Weak match only: ${best.card.name} (${best.card.setName} #${best.card.localId}) with ${why}. Not confident enough to trust.`,
+        message: `Weak match only: ${best.card.name} (${best.card.setName} #${best.card.localId}) with ${why}. Not confident enough to trust.`
+          + (best.art && best.art < 0.65 ? ' The card may be shifted or angled in the frame - line it up with the NAME / ART / # zones and try again.' : ''),
       };
     }
     return { ok: true, report, ranked: ranked.slice(0, 12), best };
@@ -3544,7 +3493,8 @@
       } catch (_) { /* keep what we got */ }
       els.scanStatusBadge.textContent = 'CAMERA READY';
       scanSyncButtons();
-      scanSetStatus('Align the card inside the frame, then press SCAN CARD (or turn AUTO on).');
+      const w = els.scanVideo.videoWidth || 0, h = els.scanVideo.videoHeight || 0;
+      scanSetStatus(`Camera ready (${w}x${h}). ${w && w < 1000 ? 'LOW RESOLUTION - OCR will struggle; use USE A PHOTO if a scan fails. ' : ''}Fill the frame with the card, then press SCAN CARD (or turn AUTO on).`);
       return true;
     } catch (err) {
       console.error(err);
@@ -3603,8 +3553,11 @@
     scanState.busy = true;
     if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = true;
     try {
-      const tightened = cardCanvasFrom(sourceCanvas);
-      const cardCanvas = deskewCanvas(tightened.canvas);
+      // Guide captures already contain the card; only trust a detected crop
+      // there when it clearly dominates the frame. Photos have no guide, so a
+      // smaller card region is acceptable.
+      const tightened = cardCanvasFrom(sourceCanvas, { minArea: originLabel === 'photo' ? 0.25 : 0.5 });
+      const cardCanvas = tightened.canvas;
       const quality = analyzeCapture(cardCanvas);
       if (!quality.ok) {
         renderScanReport({ quality });
@@ -3875,7 +3828,6 @@
       nearest: scanNearestArt,
       detectCardBox,
       cardCanvasFrom,
-      deskewCanvas,
       analyzeCapture,
       cropRegion,
       preprocessForOcr,
