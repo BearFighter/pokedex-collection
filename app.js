@@ -859,6 +859,7 @@
     scanStatusBadge: $('scanStatusBadge'),
     scanManualInput: $('scanManualInput'),
     scanManualBtn: $('scanManualBtn'),
+    scanPhotoInput: $('scanPhotoInput'),
     scanStatus: $('scanStatus'),
     scanLogList: $('scanLogList'),
     scanClearBtn: $('scanClearBtn'),
@@ -2600,6 +2601,15 @@
       ui.scanStream = stream;
       els.scanVideo.srcObject = stream;
       await els.scanVideo.play();
+      // OCR lives or dies on capture resolution: ask for the best the camera offers.
+      try {
+        const track = stream.getVideoTracks()[0];
+        const caps = track.getCapabilities ? track.getCapabilities() : {};
+        const wantW = Math.min(4096, Number(caps.width?.max) || 2560);
+        const wantH = Math.min(3072, Number(caps.height?.max) || 1920);
+        await track.applyConstraints({ width: { ideal: wantW }, height: { ideal: wantH } });
+        await new Promise(r => setTimeout(r, 300));
+      } catch (_) { /* keep the stream we got */ }
       const actualW = els.scanVideo.videoWidth || 0;
       const actualH = els.scanVideo.videoHeight || 0;
       els.scanStatusBadge.textContent = 'CAMERA READY';
@@ -2607,7 +2617,10 @@
       els.scanCaptureBtn.disabled = false;
       if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
       els.scanStopBtn.disabled = false;
-      setScanStatus(`Camera ready (${actualW}x${actualH}). Set context, align card, then press CAPTURE.`);
+      const lowRes = actualW > 0 && actualW < 1000;
+      setScanStatus(`Camera ready (${actualW}x${actualH}). ` + (lowRes
+        ? 'LOW RESOLUTION - OCR will struggle. Use a full-resolution photo instead.'
+        : 'Set context, align card, then press CAPTURE.'));
     } catch (err) {
       console.error(err);
       els.scanStatusBadge.textContent = 'CAMERA ERROR';
@@ -2631,6 +2644,23 @@
 
   function setScanStatus(msg) { els.scanStatus.textContent = msg || ''; }
 
+  // Map the on-screen overlay rectangle to video pixels. The preview is drawn
+  // with object-fit: cover, so it shows a centre crop of the video - applying
+  // the on-screen fractions directly to the raw frame (the old behaviour)
+  // crops a completely different area than the user aligns the card in.
+  function mapOverlayToVideo(vw, vh, Wv, Hv) {
+    const s = Math.max(Wv / vw, Hv / vh);
+    const ox = (vw * s - Wv) / 2;
+    const oy = (vh * s - Hv) / 2;
+    // Matches .scan-overlay-frame insets: 8% left/right, 6% top/bottom.
+    const left = 0.08 * Wv, right = 0.92 * Wv, top = 0.06 * Hv, bottom = 0.94 * Hv;
+    const sx = Math.max(0, Math.min(vw, (left + ox) / s));
+    const sy = Math.max(0, Math.min(vh, (top + oy) / s));
+    const ex = Math.max(0, Math.min(vw, (right + ox) / s));
+    const ey = Math.max(0, Math.min(vh, (bottom + oy) / s));
+    return { sx, sy, sw: Math.max(1, ex - sx), sh: Math.max(1, ey - sy) };
+  }
+
   function captureFrame(modeOverride) {
     const video = els.scanVideo;
     if (!video || !video.videoWidth) return null;
@@ -2639,14 +2669,13 @@
     const vh = video.videoHeight;
 
     const mode = modeOverride || (els.scanCropSelect ? els.scanCropSelect.value : 'frame');
-    // Crop to the card overlay frame (matches .scan-overlay-frame inset: top 6%, left 8%, right 8%, bottom 6%)
-    const frame = mode === 'full'
-      ? { left: 0, top: 0, right: 0, bottom: 0 }
-      : { left: 0.08, top: 0.06, right: 0.08, bottom: 0.06 };
-    const sx = Math.round(vw * frame.left);
-    const sy = Math.round(vh * frame.top);
-    const sw = Math.round(vw * (1 - frame.left - frame.right));
-    const sh = Math.round(vh * (1 - frame.top - frame.bottom));
+    let sx = 0, sy = 0, sw = vw, sh = vh;
+    if (mode !== 'full') {
+      const box = video.getBoundingClientRect();
+      const rect = mapOverlayToVideo(vw, vh, Math.max(1, box.width), Math.max(1, box.height));
+      sx = Math.round(rect.sx); sy = Math.round(rect.sy);
+      sw = Math.round(rect.sw); sh = Math.round(rect.sh);
+    }
 
     // Scale up for OCR clarity. OCR on card numbers needs a large, sharp image.
     // Target ~2200px on the long side, allow generous upscale for low-res cameras, but never downscale.
@@ -2751,7 +2780,7 @@
     let nameGuess = null;
     lines.forEach((line, index) => {
       let clean = line.replace(/[^A-Za-z0-9' .\-]/g, ' ').replace(/\s+/g, ' ').trim();
-      clean = clean.replace(/\bhp\s*\d+\b/ig, '').replace(/\s+/g, ' ').trim();
+      clean = clean.replace(/\bhp\s*\d+\b/ig, '').replace(/\b\d+\s*hp\b/ig, '').replace(/\s+/g, ' ').trim();
       if (!clean) return;
       if (/\d{2,}\s*\/\s*\d+/.test(clean)) return; // set number line
       if (/^[^A-Za-z]*$/.test(clean)) return;
@@ -2869,11 +2898,33 @@
     els.scanDetailModal.setAttribute('aria-hidden', 'true');
   }
 
-  async function recognizeText(imgData, lang) {
-    if (!window.Tesseract) throw new Error('Tesseract not loaded.');
-    const result = await Tesseract.recognize(imgData, lang, {
-      logger: m => { if (m.status) setScanStatus(`OCR (${lang}): ${m.status} ${m.progress ? Math.round(m.progress*100)+'%' : ''}`); }
+  // One worker per language, reused across passes and scans. Creating a worker
+  // per pass (the old Tesseract.recognize shortcut) re-loads the language data
+  // every time - slow, and much more likely to fail on a phone.
+  let ocrWorker = null;
+  let ocrWorkerLang = '';
+  async function getOcrWorker(lang) {
+    const l = String(lang || 'eng');
+    if (ocrWorker && ocrWorkerLang === l) return ocrWorker;
+    if (ocrWorker) { try { await ocrWorker.terminate(); } catch (_) { /* ignore */ } ocrWorker = null; }
+    ocrWorker = await Tesseract.createWorker(l, 1, {
+      logger: m => { if (m.status) setScanStatus(`OCR (${l}): ${m.status} ${m.progress ? Math.round(m.progress*100)+'%' : ''}`); }
     });
+    ocrWorkerLang = l;
+    return ocrWorker;
+  }
+
+  async function recognizeText(imgData, lang, opts = {}) {
+    if (!window.Tesseract) throw new Error('Tesseract not loaded.');
+    const worker = await getOcrWorker(lang);
+    try {
+      await worker.setParameters({
+        // PSM 7 reads a single line (title/number bands); PSM 3 auto-lays out a full card.
+        tessedit_pageseg_mode: opts.singleLine ? '7' : '3',
+        preserve_interword_spaces: '1',
+      });
+    } catch (_) { /* parameters unsupported - keep defaults */ }
+    const result = await worker.recognize(imgData);
     const data = result?.data;
     // Drop low-confidence lines: they are mostly glare/background noise that the
     // set/name heuristics would otherwise treat as text.
@@ -2958,8 +3009,9 @@
     const ocrLang = els.scanLangSelect.value || 'eng';
     const dbLang = els.scanApiLangSelect.value || 'en';
     setScanStatus('Reading card number/set from photo (OCR)...');
+    let text = '';
     try {
-      let text = await recognizeText(imgData, ocrLang);
+      text = await recognizeText(imgData, ocrLang);
       let hints = extractCardHints(text);
 
       // If no set+number found and we used a non-latin OCR, try an english pass for the numbers
@@ -2990,7 +3042,7 @@
         setScanStatus('Reading the number band...');
         try {
           const numberImg = await cropRegionFromDataUrl(imgData, NUMBER_BAND);
-          const numberText = await recognizeText(numberImg, ocrLang);
+          const numberText = await recognizeText(numberImg, ocrLang, { singleLine: true });
           const numberHints = extractCardHints(numberText);
           if (numberHints.setId || numberHints.localId) {
             hints = {
@@ -3005,16 +3057,17 @@
         } catch (e) { console.warn('number band OCR failed', e); }
       }
 
-      // Title band: only when no name was read from the full card.
-      if (!hints.nameGuess) {
-        try {
-          const titleImg = await cropRegionFromDataUrl(imgData, TITLE_BAND);
-          const titleText = await recognizeText(titleImg, ocrLang);
-          const titleHints = extractCardHints(titleText);
-          if (titleHints.nameGuess) hints.nameGuess = titleHints.nameGuess;
-          text = text + '\n--- title band ---\n' + titleText;
-        } catch (e) { console.warn('title band OCR failed', e); }
-      }
+      // Title band: a second read of the name area. It only replaces the full
+      // pass name when the full pass produced something unusable (digits, too
+      // short) - either pass can win on any given card.
+      try {
+        const titleImg = await cropRegionFromDataUrl(imgData, TITLE_BAND);
+        const titleText = await recognizeText(titleImg, ocrLang, { singleLine: true });
+        const titleHints = extractCardHints(titleText);
+        const usableName = (n) => !!n && n.length >= 3 && !/\d/.test(n) && /^[A-Za-z][A-Za-z' .-]+$/.test(n);
+        if (!usableName(hints.nameGuess) && usableName(titleHints.nameGuess)) hints.nameGuess = titleHints.nameGuess;
+        text = text + '\n--- title band ---\n' + titleText;
+      } catch (e) { console.warn('title band OCR failed', e); }
 
       // If still nothing useful and we cropped, retry once with full frame
       if (!hints.setId && !hints.localId && !hints.nameGuess && cropMode !== 'full') {
@@ -3037,7 +3090,7 @@
     } catch (err) {
       console.error(err);
       setScanStatus('OCR failed: ' + (err.message || err));
-      addScanLog({ status: 'warn', title: 'OCR failed', text: String(err.message || err), imgData });
+      addScanLog({ status: 'warn', title: 'OCR failed', text: String(err.message || err) + (text ? ' | OCR read: ' + text.slice(0, 160) : ''), imgData });
     } finally {
       ui.scanBusy = false;
       els.scanCaptureBtn.disabled = !ui.scanStream;
@@ -3315,8 +3368,10 @@
         await showLookupCandidate(detail, lang, `OCR ${hints.setId}-${hints.localId} → ${id}`, imgData);
         return;
       } catch (err) {
-        addScanLog({ status: 'warn', title: 'Lookup failed: ' + hints.setId + '-' + hints.localId, text: 'Could not resolve that set+number. Check set ID/number or try a different DB language.', imgData });
-        setScanStatus('OCR found ' + hints.setId + '-' + hints.localId + ' but lookup failed. Try manual set+number or a different DB language.');
+        // Expected miss, not a crash: keep it as INFO and fall through to
+        // name/art matching instead of showing a scary ERROR tile.
+        addScanLog({ status: 'info', title: 'Set lookup missed: ' + hints.setId + '-' + hints.localId, text: 'That set+number does not resolve. Falling back to name/art matching.', imgData });
+        setScanStatus('Could not resolve ' + hints.setId + '-' + hints.localId + '. Trying name and art matching...');
         // fall through to name guess
       }
     }
@@ -3365,7 +3420,7 @@
     list.unshift(entry);
     while (list.length > 24) list.pop();
     // Store a small thumbnail to avoid localStorage quota bloat on phones.
-    try { entry.imgData = await makeThumbnail(imgData || '', 160, 0.68); } catch { entry.imgData = ''; }
+    try { entry.imgData = await makeThumbnail(imgData || '', 240, 0.78); } catch { entry.imgData = ''; }
     // update stored entry (it’s the same object reference in list)
     saveScanLog(list);
     renderScanLog();
@@ -3484,6 +3539,25 @@
     if (els.scanOcrBtn) els.scanOcrBtn.addEventListener('click', runScanCapture);
     els.scanManualBtn.addEventListener('click', runScanManual);
     els.scanManualInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runScanManual(); });
+    if (els.scanPhotoInput) els.scanPhotoInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const dataUrl = await new Promise((res, rej) => {
+          const r = new FileReader();
+          r.onload = () => res(String(r.result || ''));
+          r.onerror = () => rej(r.error);
+          r.readAsDataURL(file);
+        });
+        if (!dataUrl) return;
+        setScanStatus('Scanning photo at full resolution...');
+        await runScanCapture(dataUrl);
+      } catch (err) {
+        console.error(err);
+        setScanStatus('Could not read that photo: ' + (err.message || err));
+      }
+    });
     els.scanClearBtn.addEventListener('click', clearScanLog);
 
     if (els.scanSettingsBtn) els.scanSettingsBtn.addEventListener('click', openScanSettings);

@@ -573,7 +573,13 @@
                     <div class="scan-match-status" id="scanMatchStatus"></div>
                   </div>
 
-                  <button class="pd-btn pd-btn-small scan-manual-shortcut" id="scanManualShortcutBtn" type="button">TYPE SET + NUMBER</button>
+                  <div class="scan-shortcut-row">
+                    <button class="pd-btn pd-btn-small scan-manual-shortcut" id="scanManualShortcutBtn" type="button">TYPE SET + NUMBER</button>
+                    <label class="pd-btn pd-btn-small scan-photo-btn" title="Use a full-resolution photo instead of the live camera">
+                      USE A PHOTO
+                      <input type="file" id="scanPhotoInput" accept="image/*" hidden />
+                    </label>
+                  </div>
 
                   <div class="scan-feed-block">
                     <div class="scan-feed-head">
