@@ -720,6 +720,7 @@
     scannerCloseBtn: $('scannerCloseBtn'),
     scanLangSelect: $('scanLangSelect'),
     scanApiLangSelect: $('scanApiLangSelect'),
+    scanSetContext: $('scanSetContext'),
     scanStartBtn: $('scanStartBtn'),
     scanCaptureBtn: $('scanCaptureBtn'),
     scanStopBtn: $('scanStopBtn'),
@@ -1510,14 +1511,17 @@
         <div class="set-browse-header">
           <div>
             <div class="set-browse-name">${esc(setData.name || setId)} <span style="color:#6a6658;font-weight:700;">(${esc(setId)})</span></div>
-            <div class="search-pokemon-sub">${esc(String(setData.releaseDate || '').slice(0,4) || '')} • ${cards.length} cards</div>
+            <div class="search-pokemon-sub">${esc(String(setData.releaseDate || '').slice(0,4) || '')} • ${cards.length} cards • source: ${usedLang.toUpperCase()}</div>
           </div>
-          <div class="set-browse-progress">${ownedCount}/${total} owned</div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <div class="set-browse-progress" id="setBrowseProgress">${ownedCount}/${total} owned</div>
+            <button class="mini-btn primary" id="setAddAllBtn" type="button">ADD ALL UNOWNED</button>
+          </div>
         </div>
         ${cards.map(card => renderSetBrowseRow(card, usedLang, setData)).join('')}
       `;
 
-      $$('.set-add-btn', els.setBrowseResults).forEach(btn => {
+      $('.set-add-btn', els.setBrowseResults).forEach(btn => {
         btn.addEventListener('click', async () => {
           const id = btn.getAttribute('data-id');
           const cardLang = btn.getAttribute('data-lang') || lang;
@@ -1537,6 +1541,25 @@
           }
         });
       });
+
+      const addAllBtn = document.getElementById('setAddAllBtn');
+      if (addAllBtn) {
+        addAllBtn.addEventListener('click', async () => {
+          const unowned = cards.filter(c => !(store.printings[c.id] && isOwnedPrinting(store.printings[c.id])));
+          if (!unowned.length) { addAllBtn.textContent = 'ALL OWNED'; return; }
+          if (!confirm('Add ' + unowned.length + ' unowned cards from this set to your collection?')) return;
+          addAllBtn.disabled = true;
+          let done = 0;
+          for (const card of unowned) {
+            try { await addPrintingById(card.id, usedLang, 'set-bulk'); done++; } catch (e) { console.warn('bulk add failed', card.id, e); }
+            addAllBtn.textContent = 'ADDING ' + done + '/' + unowned.length;
+          }
+          addAllBtn.textContent = 'DONE (' + done + ')';
+          refreshAfterChange();
+          // refresh browse view to show owned states
+          runSetBrowse();
+        });
+      }
     } catch (err) {
       console.error(err);
       els.setBrowseStatus.textContent = `Could not load set "${setId}": ${err.message || err}`;
@@ -1966,18 +1989,29 @@
   }
 
   async function handleScanResult({ imgData, text, hints, dbLang }) {
+    const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
+    // If we got a number but no set, use the scan context set
+    if (!hints.setId && hints.localId && contextSet) {
+      hints.setId = contextSet;
+    }
+    // Also try to extract a bare number if context set is provided and nothing found
+    if (!hints.setId && !hints.localId && contextSet) {
+      const m = String(text || '').match(/\b(\d{1,3})\s*\/\s*\d{1,3}\b/) || String(text || '').match(/\b(\d{2,3})\b/);
+      if (m) { hints.setId = contextSet; hints.localId = m[1]; }
+    }
+
     // 1) If we found set+number, try direct resolve (best for non-English cards)
     if (hints.setId && hints.localId) {
-      setScanStatus(`Found ${hints.setId}-${hints.localId}. Resolving across languages...`);
+      setScanStatus('Found ' + hints.setId + '-' + hints.localId + '. Resolving across languages...');
       try {
         const { printing: p, id, lang } = await resolveCardIdAcrossLangs(hints.setId, hints.localId, dbLang);
-        addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || hints.setId} #${p.localId} (${lang.toUpperCase()}, ${id})`, imgData });
-        setScanStatus(`Added ${p.name} (${id}, ${lang.toUpperCase()}).`);
+        addScanLog({ status: 'good', title: 'Added: ' + p.name, text: (p.set?.name || hints.setId) + ' #' + p.localId + ' (' + lang.toUpperCase() + ', ' + id + ')', imgData });
+        setScanStatus('Added ' + p.name + ' (' + id + ', ' + lang.toUpperCase() + ').');
         refreshAfterChange();
         return;
       } catch (err) {
-        addScanLog({ status: 'warn', title: `Found ${hints.setId}-${hints.localId} but lookup failed`, text: 'Try manual add, a different DB language, or check the set ID.', imgData });
-        setScanStatus(`OCR found ${hints.setId}-${hints.localId} but lookup failed. Try manual set+number or a different DB language.`);
+        addScanLog({ status: 'warn', title: 'Found ' + hints.setId + '-' + hints.localId + ' but lookup failed', text: 'Try manual add, a different DB language, or check the set ID.', imgData });
+        setScanStatus('OCR found ' + hints.setId + '-' + hints.localId + ' but lookup failed. Try manual set+number or a different DB language.');
         // fall through to name guess
       }
     }
@@ -2057,6 +2091,23 @@
     const raw = String(els.scanManualInput.value || '').trim();
     if (!raw) { setScanStatus('Enter a name or set-number (e.g. sv2a-001).'); return; }
     const dbLang = els.scanApiLangSelect.value || 'en';
+    const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
+    // Number-only with context set
+    const numOnly = raw.match(/^(\d+[a-zA-Z]?)$/);
+    if (numOnly && contextSet) {
+      setScanStatus('Resolving ' + contextSet + '-' + numOnly[1] + '...');
+      try {
+        const { printing: p, id, lang } = await resolveCardIdAcrossLangs(contextSet, numOnly[1], dbLang);
+        addScanLog({ status: 'good', title: 'Added: ' + p.name, text: (p.set?.name || '') + ' #' + p.localId + ' (' + lang.toUpperCase() + ', ' + id + ')', imgData: '' });
+        setScanStatus('Added ' + p.name + ' (' + id + ', ' + lang.toUpperCase() + ').');
+        els.scanManualInput.value = '';
+        refreshAfterChange();
+        return;
+      } catch (err) {
+        setScanStatus('Could not resolve "' + contextSet + '-' + numOnly[1] + '".');
+        return;
+      }
+    }
     // Try parse as set-number
     const m = raw.match(/^([a-zA-Z0-9]+)[-\s]+(\d+[a-zA-Z]?)$/);
     if (m) {
