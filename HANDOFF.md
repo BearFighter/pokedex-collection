@@ -76,7 +76,7 @@ Primary use case is an iPhone 16 PWA added to the home screen; Android phones ar
 
 ## Data & storage
 - **Collection store:** `pokedexCollectionV1` — `{ v, updatedAt, displayChoices, printings: { [cardId]: {...} }, goals: [] }`.
-- **Session:** `pokedexSessionV1`. **Evolution cache:** `pokedexEvoCacheV1`. **Scan log:** `pokedexScanLogV1`.
+- **Session:** `pokedexSessionV1`. **Evolution cache:** `pokedexEvoCacheV1`. **Scan log:** `masterdexScanLogV2` (the old `pokedexScanLogV1` is left untouched but no longer shown).
 - Printings are keyed by lang-aware TCGdex card IDs (e.g. `base1-58`, `SV2a-025`).
 - Export/Import is JSON (import merges, keeping max qty).
 
@@ -86,40 +86,46 @@ Primary use case is an iPhone 16 PWA added to the home screen; Android phones ar
 - Known TCGdex gaps: KO data is incomplete for some sets (e.g. `sv2a` KO has no cards), so the app falls back KO→JA→EN→ZH-TW (`langFallbackOrder`). Some JP card images 404 (broken thumbnails).
 
 ## Scanner
-Opened from the lens button. Works from the live camera **or a photo file (USE A PHOTO)**, which runs the same pipeline on a full-resolution image.
+Opened from the lens button. Works from the live camera **or a photo file (USE A PHOTO)**.
+
+### Identification order (Damon's spec)
+1. **NAME** - title-band OCR, fuzzy-matched against every real card name.
+2. **ART** - DINOv2-small embedding of the artwork window, nearest neighbours in a prebuilt local index of every English TCGdex card.
+3. **TEXT** - body OCR, matched against the candidates' attack/ability names.
+4. **NUMBER** - collector number / printed total / set abbreviation, validated against TCGdex set data (last resort only).
+
+Name and art normally decide a scan; text and number stages only run when the top candidates are still close. Every stage validates against the catalog and reports what it read and why it was rejected - nothing passes through unchecked.
+
+### Art index (the part that makes it work without set context)
+- `scan-index/` holds `embeddings.bin` (int8, 384-dim DINOv2 CLS embeddings of the artwork window for every English TCGdex card), `cards.json` (compact card + set table) and `meta.json`.
+- Built by `tools/scan-index/build-index.mjs` (see the `scan-index-tools` folder in the parent workspace): crawls TCGdex, caches every `low.webp`, runs `dinov2-small-q8.onnx` via onnxruntime-node, writes the app files. Re-run to refresh after new sets.
+- The app loads `onnxruntime-web` (CDN) + `scan-model/dinov2-small-q8.onnx` (local) and embeds the capture with the exact same preprocessing as the builder: canonical 210x294 card, art window x 8-92% y 10-52%, 224x224 stretch, ImageNet normalization, CLS token, L2 normalize, int8 quantize.
+- Cosine similarity over int8 is exact up to rounding, so the shipped index is compact without changing rankings.
+- Artwork is language-independent: a Korean/Japanese card matches the English index entry for the same artwork.
 
 ### Capture
-- Overlay rectangle is mapped to video pixels through the `object-fit: cover` transform (`mapOverlayToVideo`) — the on-screen preview and the captured crop now match. (Previously fixed fractions of the raw frame were used, which on a phone captured a completely different, landscape area.)
-- Capture is upscaled to ~2200px long side, contrast-boosted (×1.18), JPEG 0.96.
-- Camera is asked for its maximum resolution; a **LOW RESOLUTION** warning appears under 1000px wide.
-- **Visual match** (CAPTURE with Set Context): 6×6 RGB art descriptor per set card, ranked against the capture. **OCR** (OCR button / CAPTURE without context): text pipeline below.
-- **Set Context** accepts a TCGdex set ID (`sv2a`) or a set name (`151`, `Paldea Evolved`, unique prefix like `paldea`). `resolveSetToken` maps names via the TCGdex `/sets` list; a datalist of set names is populated when the scanner opens.
+- The alignment frame is mapped to video pixels through the real DOM rects and the `object-fit: cover` transform.
+- Captures are tightened onto the card: edge map -> connected components -> convex hull -> minimum-area rotated rectangle (document-scanner pipeline), then cropped upright. Falls back to the alignment frame when no card-shaped rectangle is found.
+- Projection-profile deskew straightens residual rotation before OCR.
+- A capture quality gate rejects dark/blown-out/blurry/empty frames with explicit reasons.
 
-### OCR pipeline
-- Tesseract.js v5 (CDN). **One worker per language, reused** across passes/scans (`getOcrWorker`).
-- Pass 1: full card, PSM 3. Pass 2 (if no plausible set+number): **number band** (bottom 12%), PSM 6 (block - the band is several stacked lines). Pass 3: **title band** (top 14%), PSM 7; its name only replaces the full-pass name when the latter is unusable.
-- OCR language selectable (default **English**); OCR lines below confidence 55 are dropped.
-
-### Parsing & routing (`extractCardHints` → `handleScanResult`)
-- Collects all set+number candidates in reliability order; validates them against the real TCGdex set list (`isKnownSetId`, per language) before lookup. Bogus OCR set codes (`ba`, `hp`, `stage`, …) are ignored and the printed number is used.
-- Printed set size (`58/102`) identifies candidate sets by card count (`findSetsByCardTotal`, matching the printed **official** count or the total-with-secrets); the number is resolved in each (`resolveNumberAcrossSets`) and the OCR name picks between them.
-- Valid set+number: cross-language lookup → confirm card (never auto-added).
-- Otherwise name search: candidates ranked by mechanic hits (attack/ability names found in the OCR text) then art distance (`rankScanCandidates`), rendered with confirm buttons (`renderCandidateList`).
-- Next band/context/fallbacks keep the scan moving instead of dead-ending.
-
-### Art descriptor
-- `artDescriptorFromImageData`: 6×6 RGB block averages, per-channel mean removed, contrast normalised, int8 (108 values); distance = mean absolute difference over 5 jittered windows.
-- Measured on 200 synthetic degraded captures (blur, brightness, rotation, offset, noise): **100% top-1 vs 72% for the old dHash**, margin 2.64× vs 1.10×. (Matches the methodology/results published by pk-scan, an open-source Expo card scanner.)
-- Visual-match confidence uses the margin over the runner-up, not an absolute distance.
+### Strictness
+- Name matches below 0.72 are rejected (with the closest name and its score shown).
+- OCR set codes must exist in TCGdex abbreviations; printed totals must match a real set's official/total count; card numbers must exist in the set.
+- A scan that resolves nothing shows NO CONFIDENT MATCH plus the closest untrusted guesses and the stage-by-stage report.
 
 ### Known scanner issues
-- Live camera path is **untested in the dev environment** (no camera); it was verified numerically (overlay mapping) and end-to-end with a real card image via USE A PHOTO (Base Set Pikachu resolves to `base1-58` with a single confirm card).
-- Stylised card names still OCR poorly sometimes; the title band can read garbage on some cards.
-- English printed set codes (`SVI`, `PAL`, `OBF`, …) are not TCGdex set IDs, so they fall back to the printed number + Set Context.
-- Name-only scans rank at most the first 8 detail-fetched candidates; the correct printing may be outside that slice if no number was read.
-- Korean cards need the Korean OCR language selected (default is English).
-- No card-rectangle auto-detection yet; the user must align the card in the overlay.
-- Previously reported Pikachu mis-ID (`AL-48`) is addressed by the set validation + band passes, but should be re-tested on a real card.
+- The index is English-only in v1 (art is shared across languages, so non-English cards of the same artwork still match; printings that only exist in other languages won't).
+- Very old TCGdex images are 245x337 - the tiny collector number is often unreadable there (stage 4 rejects it rather than guessing).
+- Stylised card names OCR imperfectly; that is why art is weighted above name and name is never required.
+- Same-artwork reprints (e.g. Base Set vs Base Set 2) tie on art; the scanner says "same artwork in N printings" and asks you to pick by set/number.
+- The live camera path can only be truly verified on a device; the pipeline is verified with real card photos through USE A PHOTO.
+
+### Verified (2026-12-23)
+- Full-catalog art retrieval on 182 degraded captures: exact-id top-1 83.0%, top-5 96.7%, same-name top-1 93.4%.
+- End-to-end through the real UI path with synthetic desk photos: Base Set Pikachu / Charizard / Blastoise all resolved #1 from clean, desk, blurry and tilted photos; a non-card photo is rejected with an explicit message.
+- 22,120 of 22,131 English cards indexed; 11 have no TCGdex image (HTTP 404).
+
 
 ## Manual add / non-English workflow
 - For KO/JA cards enter set ID + card number (language optional); the resolver tries ID padding variants and language fallbacks.
@@ -134,16 +140,15 @@ Opened from the lens button. Works from the live camera **or a photo file (USE A
 - Browser console noise: `favicon.ico` 404 is expected; a Tesseract "r.slice(...).join" uncaught error appears if an OCR run is interrupted by reload.
 
 ## Suggested next steps
-1. **Species-scoped art index** for name-only scans: art-rank all name results (cap ~60 images) before fetching details, instead of only the first 8.
-2. **Card rectangle detection** (simple quad/edge detection in canvas) to auto-align the card, removing the overlay dependency.
-3. **Variant-aware printing model** (reverse holo, 1st edition, promo stamp, language as part of printing identity) for true master/grandmaster sets.
-4. **Grandmaster + promo goals**, and species goals across languages (needs a reliable per-language species name source, e.g. PokeAPI species names).
-5. **Graded/slab/sealed goals** would need new fields (grade, cert, product) — currently out of scope.
-6. **Per-user storage** or explicitly present the app as single-collection; today accounts are cosmetic.
-7. Cache the set list / set metadata in localStorage (currently in-memory per session).
+1. Extend the art index beyond English (JA/KO/ZH-only printings) by adding their sets to the builder.
+2. Full perspective warp (homography) instead of the rotated-rect crop for very angled photos.
+3. Variant-aware printing model (reverse holo, 1st edition, promo stamp, language as part of printing identity) for true master/grandmaster sets.
+4. Grandmaster + promo goals, and species goals across languages (needs a reliable per-language species name source, e.g. PokeAPI species names).
+5. Graded/slab/sealed goals would need new fields (grade, cert, product) — currently out of scope.
+6. Per-user storage or explicitly present the app as single-collection; today accounts are cosmetic.
+7. Cache the set list / set metadata in localStorage (the scanner caches set metadata for 14 days; the library does not).
 8. Better KO workflow: explicit "Korean card = Japanese set" mode defaulting the fallback to JA.
-9. OCR: dedicated number-band pass with a digit/letter whitelist.
-10. Add a reminder to export (data is local only and lost if browser data is cleared).
+9. Add a reminder to export (data is local only and lost if browser data is cleared).
 
 ## Code map (`app.js`, single IIFE)
 - Config: `ACCOUNTS`, store keys, `API_BASE`, `GEN_RANGES`, `RULE_TARGETS`.
@@ -152,7 +157,7 @@ Opened from the lens button. Works from the live camera **or a photo file (USE A
 - Grouping/render: `buildPokemonGroups`, `renderCollection`, `renderDetail`, `renderDetailAllCards`, `renderPokeRow`.
 - Library: `runLibrarySearch`, `renderLibraryResults`, `renderLibraryCardRow`, `runSetBrowse`, `renderSetBrowseRow`, `runManualAdd`, `setLibraryMode`, `runLibraryAction`.
 - Goals: `bindGoals`, `computeGoalProgress`, `renderGoals`.
-- Scanner: `captureFrame`, `mapOverlayToVideo`, `cropRegionFromDataUrl`, `extractCardHints`, `handleScanResult`, `recognizeText`/`getOcrWorker`, `showLookupCandidate`, `renderCandidateList`, `rankScanCandidates`, visual match (`loadSetForMatching`, `computeSetHashes`, `matchCaptureToSetContext`, `renderScanMatches`, `artDescriptorFromImageData`, `artDescriptorsFromSource`).
+- Scanner: index (`scanLoadIndex`, `scanNearestArt`), model (`scanEnsureModel`, `scanEmbedCanvas`), OCR (`scanEnsureOcr`, `scanOcrCanvas`, `preprocessForOcr`, `cropRegion`), capture (`guideRectInVideo`, `captureFromVideo`, `detectCardBox`, `convexHull`, `minAreaRect`, `cardCanvasFrom`, `deskewCanvas`, `analyzeCapture`), identification (`scanIdentify`, `scanCleanName`, `scanFuzzyNames`, `parseNumberReadings`, `scanLoadSetMeta`), results (`renderScanReport`, `renderScanMatches`, `scanAddMatch`), feed (`addScanLog`, `renderScanLog`, `openScanDetail`), autoscan (`scanAutoTick`, `setAutoScan`), wiring (`bindScanner`). Debug handle: open the app with `?scanDebug` to get `window.__scanDebug`.
 
 ## Files
 - `index.html` — UI structure (login, shell, tabs, modals, scanner drawer)

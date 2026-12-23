@@ -560,7 +560,6 @@
                 <div class="scanner-camera-col">
                   <div class="scanner-viewport" id="scannerViewport">
                     <video id="scanVideo" class="scan-video" autoplay playsinline muted></video>
-                    <canvas id="scanCanvas" class="scan-canvas"></canvas>
                     <div class="scan-overlay-frame" id="scanOverlayFrame">
                       <div class="scan-corner scan-corner-tl"></div>
                       <div class="scan-corner scan-corner-tr"></div>
@@ -573,21 +572,15 @@
                   </div>
                   <div class="scanner-capture-bar">
                     <button class="pd-btn pd-btn-dark" id="scanStartBtn" type="button">START</button>
-                    <button class="pd-btn pd-btn-primary scan-capture-main" id="scanCaptureBtn" type="button">CAPTURE</button>
-                    <button class="pd-btn" id="scanOcrBtn" type="button" title="OCR fallback">OCR</button>
+                    <button class="pd-btn pd-btn-primary scan-capture-main" id="scanCaptureBtn" type="button">START + SCAN</button>
+                    <button class="pd-btn scan-auto-btn" id="scanAutoBtn" type="button" aria-pressed="false">AUTO: OFF</button>
                   </div>
                 </div>
 
                 <div class="scanner-side-col">
-                  <div class="scan-context-row">
-                    <label class="pd-label scan-context-label" for="scanSetContext">SET CONTEXT (OPTIONAL)</label>
-                    <input class="pd-input" id="scanSetContext" type="text" list="scanSetContextList" placeholder="Set name or ID (e.g. 151, Paldea Evolved, sv2a)" autocapitalize="off" autocomplete="off" spellcheck="false" />
-                    <datalist id="scanSetContextList"></datalist>
-                  </div>
-
                   <div class="scan-status-panel">
-                    <div class="scan-status-line" id="scanStatus">Ready. Press CAPTURE to scan (no set needed). Add a Set Context for faster visual matching.</div>
-                    <div class="scan-match-status" id="scanMatchStatus"></div>
+                    <div class="scan-status-line" id="scanStatus">Ready. Frame a card and press SCAN CARD - no set context needed.</div>
+                    <div class="scan-stage-report" id="scanStageReport"></div>
                   </div>
 
                   <div class="scan-matches-block">
@@ -596,16 +589,16 @@
                       <span class="scan-matches-hint">Confirm the right card to add it</span>
                     </div>
                     <div class="scan-matches" id="scanMatches">
-                      <div class="empty-note small">Visual matches appear here.</div>
+                      <div class="empty-note small">Scan a card to see matches.</div>
                     </div>
                   </div>
 
                   <div class="scan-shortcut-row">
-                    <button class="pd-btn pd-btn-small scan-manual-shortcut" id="scanManualShortcutBtn" type="button">TYPE SET + NUMBER</button>
-                    <label class="pd-btn pd-btn-small scan-photo-btn" title="Use a full-resolution photo instead of the live camera">
+                    <label class="pd-btn pd-btn-small scan-photo-btn" title="Scan a full-resolution photo instead of the live camera">
                       USE A PHOTO
                       <input type="file" id="scanPhotoInput" accept="image/*" hidden />
                     </label>
+                    <button class="pd-btn pd-btn-small scan-manual-shortcut" id="scanManualShortcutBtn" type="button">TYPE A CARD</button>
                   </div>
 
                   <div class="scan-feed-block">
@@ -637,30 +630,24 @@
                       <option value="zh-tw">Chinese (TW)</option>
                     </select>
 
-                    <label class="pd-label" for="scanLangSelect">OCR LANGUAGE (FALLBACK)</label>
-                    <select class="pd-select" id="scanLangSelect">
+                    <label class="pd-label" for="scanOcrLangSelect">OCR LANGUAGE</label>
+                    <select class="pd-select" id="scanOcrLangSelect">
                       <option value="eng" selected>English</option>
                       <option value="kor">Korean</option>
                       <option value="jpn">Japanese</option>
                       <option value="chi_tra">Chinese (Trad)</option>
-                      <option value="eng+kor">English + Korean</option>
-                      <option value="eng+jpn">English + Japanese</option>
                     </select>
+                    <p class="help-text">The art stage does not care about language - the same artwork is printed in every language. OCR language only affects the name/text/number stages.</p>
 
-                    <label class="pd-label" for="scanCropSelect">CAPTURE CROP</label>
-                    <select class="pd-select" id="scanCropSelect">
-                      <option value="frame" selected>Card frame (recommended)</option>
-                      <option value="full">Full camera frame</option>
-                    </select>
+                    <div class="scan-index-status" id="scanIndexStatus">Art index not loaded yet.</div>
 
                     <div class="scan-modal-divider"></div>
 
                     <label class="pd-label" for="scanManualInput">MANUAL ADD / RESOLVE</label>
                     <div class="manual-add-row scan-modal-manual">
-                      <input class="pd-input" id="scanManualInput" type="text" placeholder="Name or set-number (e.g. sv2a-001)" autocomplete="off" />
+                      <input class="pd-input" id="scanManualInput" type="text" placeholder="Card name or set-number (e.g. sv2a-001)" autocomplete="off" />
                       <button class="pd-btn" id="scanManualBtn" type="button">RESOLVE</button>
                     </div>
-                    <p class="help-text scan-settings-help">Mixed bulk tip: scan without a set context to read number/set (confirm before adding). If you know the set, enter Set Context for visual matching. For Korean cards use the matching Japanese set ID.</p>
 
                     <details class="scan-ocr-details">
                       <summary class="scan-ocr-summary">Last OCR text (debug)</summary>
@@ -704,6 +691,7 @@
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

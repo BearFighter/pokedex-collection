@@ -1,0 +1,14 @@
+{
+  "name": "masterdex-scan-index",
+  "private": true,
+  "type": "module",
+  "description": "Builds and evaluates MasterDex's artwork-first scan index.",
+  "scripts": {
+    "build": "node build-index.mjs",
+    "eval": "node eval-full.mjs"
+  },
+  "dependencies": {
+    "onnxruntime-node": "^1.23.0",
+    "sharp": "^0.34.0"
+  }
+}

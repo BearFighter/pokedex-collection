@@ -8,7 +8,7 @@ A static, GitHub-Pages-ready Pokémon TCG collection tracker styled like a class
 - **Evolution-chain sorting** (A–Z by chain), plus Pokédex-number and alphabetical sorting.
   - Divergent evolution families (e.g. Eevee) are split into separate branch chains.
 - **Library search** to find cards and add printings you own.
-- **Card scanner** (camera + OCR via Tesseract.js) with EN/KO/JA/ZH OCR options and manual set+number fallback. Full-screen scanner on phones with a card-shaped viewfinder.
+- **Card scanner** with no set context: name OCR → DINOv2 artwork matching against a local catalog index → attack/ability text → collector number as a last resort. Camera or photo input, autoscan, EN/KO/JA/ZH OCR options, per-stage diagnostics when a scan fails, and a scan feed.
 - **Overview dashboard** showing totals, generation breakdown, top sets, and near-playable priorities.
   - The 4-variant **game mode** info (rule explainer, playable/near stats, priority list) can be toggled on/off and is remembered per device.
 - **Goals tab** for generation goals, set/master-set goals, and custom goals.

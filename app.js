@@ -49,6 +49,40 @@
   const uid = () => 'g' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
   const debounce = (fn, ms = 250) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
+  // Language fallback order for TCGdex lookups. Korean releases match Japanese
+  // releases more closely than English.
+  function langFallbackOrder(preferredLang) {
+    const pref = String(preferredLang || 'en').toLowerCase();
+    const base = pref === 'ko'
+      ? ['ko', 'ja', 'en', 'zh-tw']
+      : pref === 'ja'
+        ? ['ja', 'ko', 'en', 'zh-tw']
+        : pref === 'zh-tw'
+          ? ['zh-tw', 'ja', 'ko', 'en']
+          : ['en', 'ja', 'ko', 'zh-tw'];
+    return base.filter((v, i, a) => v && a.indexOf(v) === i);
+  }
+
+  // TCGdex card ids are zero-padded inconsistently between sets
+  // (sv01-001 vs base1-58), so every lookup tries the padding variants.
+  function cardIdVariants(setId, localId) {
+    const s = String(setId || '').trim().toLowerCase();
+    const raw = String(localId || '').trim();
+    const variants = new Set();
+    if (!s || !raw) return [];
+    variants.add(`${s}-${raw}`);
+    const numMatch = raw.match(/^(\d+)([a-zA-Z]*)$/);
+    if (numMatch) {
+      const num = numMatch[1];
+      const suffix = numMatch[2] || '';
+      variants.add(`${s}-${String(Number(num))}${suffix}`);
+      variants.add(`${s}-${String(Number(num)).padStart(3, '0')}${suffix}`);
+      variants.add(`${s}-${String(Number(num)).padStart(2, '0')}${suffix}`);
+      variants.add(`${s}-${num}${suffix}`);
+    }
+    return [...variants];
+  }
+
   function padDex(n) {
     const num = Number(n);
     if (!Number.isFinite(num) || num <= 0) return '???';
@@ -176,119 +210,6 @@
 
   async function getSet(setId, lang = 'en') {
     return fetchJson(`${API_BASE}/${encodeURIComponent(lang)}/sets/${encodeURIComponent(setId)}`);
-  }
-
-  // Cached set-id lists, so OCR guesses like "ba" can be checked against real sets.
-  const setListCache = new Map(); // lang -> Set<string> | null (null = could not fetch)
-  async function getSetIds(lang) {
-    const l = String(lang || 'en').toLowerCase();
-    if (setListCache.has(l)) return setListCache.get(l);
-    try {
-      const sets = await fetchJson(`${API_BASE}/${encodeURIComponent(l)}/sets`);
-      const ids = new Set((Array.isArray(sets) ? sets : []).map(s => String(s.id || '').toLowerCase()).filter(Boolean));
-      setListCache.set(l, ids);
-      return ids;
-    } catch {
-      setListCache.set(l, null);
-      return null;
-    }
-  }
-
-  // true = real set, false = definitely not a set, null = could not check (offline)
-  async function isKnownSetId(setId, dbLang) {
-    const id = String(setId || '').toLowerCase();
-    if (!id) return false;
-    let checked = false;
-    for (const lang of langFallbackOrder(dbLang)) {
-      const ids = await getSetIds(lang);
-      if (!ids) continue;
-      checked = true;
-      if (ids.has(id)) return true;
-    }
-    return checked ? false : null;
-  }
-
-  // Set Context accepts the TCGdex set id (sv2a) or the set name
-  // ("Paldea Evolved", "151"), because nobody should need to know TCGdex ids
-  // to scan a card. Names come from the same /sets endpoint used elsewhere.
-  async function resolveSetToken(token, dbLang) {
-    const t = String(token || '').trim().toLowerCase();
-    if (!t) return '';
-    if (await isKnownSetId(t, dbLang) === true) return t;
-    let prefixHit = '';
-    for (const lang of langFallbackOrder(dbLang)) {
-      const meta = await getSetMeta(lang);
-      if (!meta) continue;
-      const exact = meta.find(s => s.name && s.name.toLowerCase() === t);
-      if (exact) return exact.id;
-      // "paldea" should work when only one set name starts with it.
-      if (!prefixHit) {
-        const pref = meta.filter(s => s.name && s.name.toLowerCase().startsWith(t));
-        if (pref.length === 1) prefixHit = pref[0].id;
-      }
-    }
-    return prefixHit;
-  }
-
-  // Set metadata (id, name, card count) cached per language.
-  const setMetaCache = new Map(); // lang -> [{id,name,total}] | null
-  async function getSetMeta(lang) {
-    const l = String(lang || 'en').toLowerCase();
-    if (setMetaCache.has(l)) return setMetaCache.get(l);
-    try {
-      const sets = await fetchJson(`${API_BASE}/${encodeURIComponent(l)}/sets`);
-      const meta = (Array.isArray(sets) ? sets : []).map(s => ({
-        id: String(s.id || '').toLowerCase(),
-        name: s.name || '',
-        // The printed total on a card ("062/193") is the official count;
-        // "total" also counts secret rares (Paldea Evolved: 193 vs 279).
-        total: Number(s.cardCount?.total) || 0,
-        official: Number(s.cardCount?.official) || 0,
-      })).filter(s => s.id);
-      setMetaCache.set(l, meta);
-      return meta;
-    } catch { setMetaCache.set(l, null); return null; }
-  }
-
-  // The printed total on a card ("58/102" -> 102) identifies sets by their
-  // card count, even when the set code itself is unreadable. Check both the
-  // official count (what is printed) and the total (secrets included).
-  async function findSetsByCardTotal(total, dbLang) {
-    const n = Number(total);
-    if (!n) return [];
-    const seen = new Map();
-    for (const lang of langFallbackOrder(dbLang)) {
-      const meta = await getSetMeta(lang);
-      if (!meta) continue;
-      for (const s of meta) {
-        const officialMatch = s.official === n;
-        if (!officialMatch && s.total !== n) continue;
-        const prev = seen.get(s.id);
-        if (!prev) seen.set(s.id, { ...s, lang, officialMatch });
-        else if (officialMatch && !prev.officialMatch) seen.set(s.id, { ...prev, officialMatch: true });
-      }
-    }
-    // A printed-total match outranks a total-with-secrets match.
-    return [...seen.values()].sort((a, b) => (b.officialMatch ? 1 : 0) - (a.officialMatch ? 1 : 0));
-  }
-
-  // Cheap exact-number lookup across a short list of candidate sets.
-  async function resolveNumberAcrossSets(sets, localId, dbLang) {
-    const found = [];
-    for (const s of sets.slice(0, 8)) {
-      let hit = null;
-      // The set may not exist in the selected database language; fall back to
-      // the language the set was discovered in.
-      for (const lang of [...new Set([dbLang, s.lang].filter(Boolean))]) {
-        for (const id of cardIdVariants(s.id, localId).slice(0, 3)) {
-          try { hit = { detail: await getCardDetail(id, lang), id, set: s }; break; }
-          catch (_) { /* try next form */ }
-        }
-        if (hit) break;
-      }
-      if (hit) found.push(hit);
-    }
-    return found;
   }
 
   // -------------------- CARD NORMALIZATION / GROUPING --------------------
@@ -798,8 +719,6 @@
     collectionSort: 'evo-az', // evo-az | dex | az
     libraryLang: 'en',
     libraryMode: 'pokemon', // pokemon | set
-    scanStream: null,
-    scanBusy: false,
     detailCards: { key: null, lang: 'en', cards: [], loading: false },
   };
 
@@ -899,28 +818,28 @@
     scannerDrawer: $('scannerDrawer'),
     scannerCloseBtn: $('scannerCloseBtn'),
     scanFabBtn: $('scanFabBtn'),
-    scanLangSelect: $('scanLangSelect'),
-    scanApiLangSelect: $('scanApiLangSelect'),
-    scanSetContext: $('scanSetContext'),
-    scanCropSelect: $('scanCropSelect'),
+    scanSettingsBtn: $('scanSettingsBtn'),
     scanStartBtn: $('scanStartBtn'),
     scanCaptureBtn: $('scanCaptureBtn'),
-    scanOcrBtn: $('scanOcrBtn'),
+    scanAutoBtn: $('scanAutoBtn'),
     scanVideo: $('scanVideo'),
-    scanCanvas: $('scanCanvas'),
     scanStatusBadge: $('scanStatusBadge'),
-    scanManualInput: $('scanManualInput'),
-    scanManualBtn: $('scanManualBtn'),
-    scanPhotoInput: $('scanPhotoInput'),
     scanStatus: $('scanStatus'),
+    scanStageReport: $('scanStageReport'),
+    scanMatches: $('scanMatches'),
+    scanPhotoInput: $('scanPhotoInput'),
+    scanManualShortcutBtn: $('scanManualShortcutBtn'),
     scanLogList: $('scanLogList'),
     scanClearBtn: $('scanClearBtn'),
-    scanMatchStatus: $('scanMatchStatus'),
-    scanMatches: $('scanMatches'),
-    scanSettingsBtn: $('scanSettingsBtn'),
     scanSettingsModal: $('scanSettingsModal'),
     scanSettingsBackdrop: $('scanSettingsBackdrop'),
     scanSettingsCloseBtn: $('scanSettingsCloseBtn'),
+    scanApiLangSelect: $('scanApiLangSelect'),
+    scanOcrLangSelect: $('scanOcrLangSelect'),
+    scanManualInput: $('scanManualInput'),
+    scanManualBtn: $('scanManualBtn'),
+    scanIndexStatus: $('scanIndexStatus'),
+    scanOcrText: $('scanOcrText'),
     scanDetailModal: $('scanDetailModal'),
     scanDetailBackdrop: $('scanDetailBackdrop'),
     scanDetailCloseBtn: $('scanDetailCloseBtn'),
@@ -2434,538 +2353,1143 @@
     });
   }
 
-  // -------------------- VISUAL MATCH (no OCR) --------------------
-  // Art descriptor: 6x6 RGB block averages with the per-channel mean removed,
-  // contrast normalised and quantised to int8 (108 values). Compared by mean
-  // absolute difference. Measured far more robust to framing/lighting than
-  // dHash-style bit hashes, which collapse on badly-framed captures.
-  const matchCache = new Map(); // key: lang|setId -> { cards: [{id,localId,name,image,desc}] }
-  const ART_WINDOWS = [
-    [0.06, 0.06], // centre
-    [0.00, 0.06], // shifted left
-    [0.12, 0.06], // shifted right
-    [0.06, 0.00], // shifted up
-    [0.06, 0.12], // shifted down
-  ];
-  const ART_WINDOW_SIZE = 0.88;
+  // -------------------- SCANNER (artwork-first) --------------------
+  // Identification order, per Damon:
+  //   1 NAME   - OCR the title band, fuzzy-match against real card names
+  //   2 ART    - DINOv2 artwork embedding vs a prebuilt local catalog index
+  //   3 TEXT   - OCR the attack/ability area, match mechanic names
+  //   4 NUMBER - OCR the collector number/set code, validate against TCGdex
+  // Every stage validates against the catalog. Garbage never passes through:
+  // a stage either produces a checked value or an explicit rejection reason.
 
-  function artDescriptorFromImageData(imgData, w, h) {
-    const grid = 6;
-    const sums = new Float64Array(grid * grid * 3);
-    const counts = new Float64Array(grid * grid);
-    for (let y = 0; y < h; y++) {
-      const gy = Math.min(grid - 1, Math.floor(y * grid / h));
-      for (let x = 0; x < w; x++) {
-        const gx = Math.min(grid - 1, Math.floor(x * grid / w));
-        const i = (y * w + x) * 4;
-        const b = gy * grid + gx;
-        sums[b * 3] += imgData.data[i];
-        sums[b * 3 + 1] += imgData.data[i + 1];
-        sums[b * 3 + 2] += imgData.data[i + 2];
-        counts[b]++;
-      }
-    }
-    const blocks = grid * grid;
-    const vals = new Float64Array(blocks * 3);
-    for (let b = 0; b < blocks; b++) {
-      const n = Math.max(1, counts[b]);
-      vals[b * 3] = sums[b * 3] / n;
-      vals[b * 3 + 1] = sums[b * 3 + 1] / n;
-      vals[b * 3 + 2] = sums[b * 3 + 2] / n;
-    }
-    // remove per-channel mean
-    const means = [0, 0, 0];
-    for (let b = 0; b < blocks; b++) {
-      means[0] += vals[b * 3]; means[1] += vals[b * 3 + 1]; means[2] += vals[b * 3 + 2];
-    }
-    means[0] /= blocks; means[1] /= blocks; means[2] /= blocks;
-    let maxAbs = 0;
-    for (let b = 0; b < blocks; b++) {
-      for (let c = 0; c < 3; c++) {
-        vals[b * 3 + c] -= means[c];
-        maxAbs = Math.max(maxAbs, Math.abs(vals[b * 3 + c]));
-      }
-    }
-    // contrast normalise and quantise
-    const out = new Int8Array(blocks * 3);
-    const scale = maxAbs > 0 ? 127 / maxAbs : 0;
-    for (let i = 0; i < vals.length; i++) out[i] = Math.max(-127, Math.min(127, Math.round(vals[i] * scale)));
-    return out;
+  const SCAN_INDEX_DIR = 'scan-index/';
+  const SCAN_MODEL_PATH = 'scan-model/dinov2-small-q8.onnx';
+  const SCAN_ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+  const SCAN_CANON_W = 210, SCAN_CANON_H = 294;
+  const SCAN_ART = { x0: 0.08, x1: 0.92, y0: 0.10, y1: 0.52 };
+  const SCAN_INPUT = { size: 224, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225] };
+  const SCAN_LOG_KEY = 'masterdexScanLogV2';
+  const SCAN_SET_META_KEY = 'masterdexSetMetaV1';
+  const SCAN_NAME_THRESHOLD = 0.72;
+  const SCAN_CONFIDENT_TOTAL = 0.55;
+
+  const scanState = {
+    stream: null,
+    busy: false,
+    auto: false,
+    autoTimer: null,
+    autoSig: null,
+    autoStableSince: 0,
+    autoHold: false,
+    index: null,
+    indexLoading: null,
+    nameDict: [],
+    model: null,
+    modelLoading: null,
+    ocrWorker: null,
+    ocrWorkerLang: '',
+    setMeta: null,
+    setMetaLoading: null,
+    lastResult: null,
+  };
+
+  // ---- small utilities -----------------------------------------------------
+  function scanSetStatus(msg, tone) {
+    if (!els.scanStatus) return;
+    els.scanStatus.textContent = String(msg || '');
+    els.scanStatus.dataset.tone = tone || '';
   }
 
-  function artDescriptorsFromSource(source, sw, sh) {
-    const size = 48;
-    const c = document.createElement('canvas');
-    c.width = size; c.height = size;
-    const ctx = c.getContext('2d');
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(source, 0, 0, sw, sh, 0, 0, size, size);
-    const full = ctx.getImageData(0, 0, size, size);
-    const ws = Math.round(size * ART_WINDOW_SIZE);
-    return ART_WINDOWS.map(([fx, fy]) => {
-      const sx = Math.min(size - ws, Math.round(size * fx));
-      const sy = Math.min(size - ws, Math.round(size * fy));
-      if (sx === 0 && sy === 0 && ws === size) return artDescriptorFromImageData(full, size, size);
-      const win = ctx.getImageData(sx, sy, ws, ws);
-      return artDescriptorFromImageData(win, ws, ws);
-    });
-  }
-
-  function artDistance(a, b) {
-    if (!a || !b || a.length !== b.length) return Infinity;
-    let sum = 0;
-    for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
-    return sum / a.length;
-  }
-
-  // Capture has several jittered windows; a reference has one. Keep the best.
-  function artDistanceMin(captureDescs, refDesc) {
-    if (!Array.isArray(captureDescs) || !captureDescs.length) return Infinity;
-    let best = Infinity;
-    for (const d of captureDescs) best = Math.min(best, artDistance(d, refDesc));
-    return best;
-  }
-
-  function loadImage(url) {
+  function loadImageEl(src) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('Image load failed: ' + url));
-      img.src = url;
+      img.onerror = () => reject(new Error('Could not load image: ' + String(src).slice(0, 120)));
+      img.src = src;
     });
   }
 
-  async function loadSetForMatching(setId, lang) {
-    const key = String(lang || 'en').toLowerCase() + '|' + String(setId || '').toLowerCase();
-    if (matchCache.has(key)) return matchCache.get(key);
-
-    const langs = langFallbackOrder(lang);
-    let setData = null;
-    let usedLang = lang;
-    let cards = [];
-    for (const l of langs) {
-      try {
-        const sd = await getSet(setId, l);
-        const arr = Array.isArray(sd.cards) ? sd.cards : [];
-        if (arr.length) { setData = sd; cards = arr; usedLang = l; break; }
-      } catch (_) { /* try next */ }
-    }
-    if (!cards.length) throw new Error('No cards found for set ' + setId);
-
-    const entry = { setId, lang: usedLang, name: setData?.name || setId, cards: [], ready: false };
-    matchCache.set(key, entry);
-
-    // Build card list with image URLs
-    entry.cards = cards.map(c => {
-      const img = c.image ? (c.image + '/low.webp') : '';
-      return { id: c.id, localId: c.localId || '', name: c.name || '', image: img, desc: null };
-    }).filter(c => c.image);
-
-    return entry;
+  function fileToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ''));
+      r.onerror = () => reject(r.error || new Error('Could not read file'));
+      r.readAsDataURL(file);
+    });
   }
 
-  async function computeSetHashes(entry, onProgress) {
-    if (entry.ready) return entry;
-    const total = entry.cards.length;
-    let done = 0;
-    await mapLimit(entry.cards, 4, async (card) => {
-      if (card.desc) { done++; return; }
-      try {
-        const img = await loadImage(card.image);
-        card.desc = artDescriptorsFromSource(img, img.naturalWidth, img.naturalHeight)[0];
-      } catch (e) {
-        card.desc = null;
+  function makeCanvas(w, h) {
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w));
+    c.height = Math.max(1, Math.round(h));
+    return c;
+  }
+
+  function canvasCtx(c) { return c.getContext('2d', { willReadFrequently: true }); }
+
+  // Crop fractional region out of a canvas, scaled to a target height.
+  // left/top/right/bottom are INSETS from each edge (so right:0.28 keeps 72% width).
+  function cropRegion(source, rel, targetH) {
+    const sw = source.width, sh = source.height;
+    const sx = Math.round(rel.left * sw), sy = Math.round(rel.top * sh);
+    const cw = Math.max(1, Math.round((1 - rel.left - rel.right) * sw));
+    const ch = Math.max(1, Math.round((1 - rel.top - rel.bottom) * sh));
+    if (cw < 8 || ch < 8) {
+      throw new Error(`Internal crop error: region ${JSON.stringify(rel)} gives ${cw}x${ch}px on a ${sw}x${sh} image.`);
+    }
+    const scale = targetH ? Math.min(4, Math.max(1, targetH / ch)) : 1;
+    const out = makeCanvas(cw * scale, ch * scale);
+    const ctx = canvasCtx(out);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, sx, sy, cw, ch, 0, 0, out.width, out.height);
+    return out;
+  }
+
+  // Grayscale + contrast stretch (+ optional invert/binarize) for OCR.
+  function preprocessForOcr(canvas, { invert = false, binarize = false } = {}) {
+    const ctx = canvasCtx(canvas);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const d = img.data;
+    const n = canvas.width * canvas.height;
+    const gray = new Uint8ClampedArray(n);
+    const hist = new Uint32Array(256);
+    for (let i = 0; i < n; i++) {
+      const g = Math.round(0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]);
+      gray[i] = g;
+      hist[g]++;
+    }
+    // 2nd/98th percentile stretch
+    const loTarget = n * 0.02, hiTarget = n * 0.98;
+    let acc = 0, lo = 0, hi = 255;
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= loTarget) { lo = v; break; } }
+    acc = 0;
+    for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= n - hiTarget) { hi = v; break; } }
+    const span = Math.max(1, hi - lo);
+    for (let i = 0; i < n; i++) {
+      let v = ((gray[i] - lo) / span) * 255;
+      v = Math.max(0, Math.min(255, v));
+      if (invert) v = 255 - v;
+      if (binarize) v = v > 140 ? 255 : 0;
+      d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v;
+      d[i * 4 + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    return canvas;
+  }
+
+  function canvasToDataUrl(canvas, quality = 0.9) {
+    return canvas.toDataURL('image/jpeg', quality);
+  }
+
+  async function scanThumbnail(dataUrl, maxW = 200) {
+    if (!dataUrl || !String(dataUrl).startsWith('data:image')) return '';
+    try {
+      const img = await loadImageEl(dataUrl);
+      const scale = Math.min(1, maxW / Math.max(img.naturalWidth || maxW, 1));
+      const c = makeCanvas((img.naturalWidth || maxW) * scale, (img.naturalHeight || maxW) * scale);
+      canvasCtx(c).drawImage(img, 0, 0, c.width, c.height);
+      return canvasToDataUrl(c, 0.72);
+    } catch { return ''; }
+  }
+
+  // ---- capture quality gate --------------------------------------------------
+  // Rejects unusable captures with specific reasons instead of feeding mush to
+  // OCR and then blaming the card database.
+  function analyzeCapture(canvas) {
+    const w = 160, h = Math.max(1, Math.round(canvas.height * (w / canvas.width)));
+    const c = makeCanvas(w, h);
+    const ctx = canvasCtx(c);
+    ctx.drawImage(canvas, 0, 0, w, h);
+    const d = ctx.getImageData(0, 0, w, h).data;
+    const n = w * h;
+    const gray = new Float32Array(n);
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const g = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+      gray[i] = g;
+      sum += g;
+    }
+    const mean = sum / n;
+    let lapSum = 0, lapSq = 0, lapN = 0;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        const lap = 4 * gray[i] - gray[i - 1] - gray[i + 1] - gray[i - w] - gray[i + w];
+        lapSum += lap; lapSq += lap * lap; lapN++;
       }
-      done++;
-      if (onProgress) onProgress(done, total);
-    });
-    entry.ready = entry.cards.some(c => c.desc);
-    return entry;
+    }
+    const lapMean = lapSum / Math.max(1, lapN);
+    const focus = lapSq / Math.max(1, lapN) - lapMean * lapMean;
+    let edges = 0, edgeN = 0;
+    for (let y = 0; y < h - 1; y++) {
+      for (let x = 0; x < w - 1; x++) {
+        const i = y * w + x;
+        const gx = Math.abs(gray[i] - gray[i + 1]);
+        const gy = Math.abs(gray[i] - gray[i + w]);
+        if (gx + gy > 26) edges++;
+        edgeN++;
+      }
+    }
+    const edgeDensity = edges / Math.max(1, edgeN);
+    const reasons = [];
+    if (mean < 32) reasons.push(`the picture is almost black (brightness ${Math.round(mean)}/255)`);
+    if (mean > 240) reasons.push(`the picture is blown out white (brightness ${Math.round(mean)}/255)`);
+    if (focus < 30) reasons.push(`the picture is blurry (focus score ${focus.toFixed(1)}, needs 30+)`);
+    if (edgeDensity < 0.012) reasons.push(`there is almost nothing in frame (detail ${(edgeDensity * 100).toFixed(1)}%, needs 1.2%+)`);
+    return { ok: reasons.length === 0, reasons, mean, focus, edgeDensity };
   }
 
-  async function matchCaptureToSetContext(imgDataUrl, setId, lang) {
-    const statusEl = els.scanMatchStatus;
-    const matchesEl = els.scanMatches;
-    if (!setId) {
-      if (statusEl) statusEl.textContent = 'Pick a set in Set Context (name or ID) to use visual matching.';
-      if (matchesEl) matchesEl.innerHTML = '';
-      return null;
+  // ---- simple card box detector ----------------------------------------------
+  // Finds the largest card-like region from an edge map, then fits a
+  // minimum-area rotated rectangle to its outline (convex hull + rotating
+  // calipers) - the standard document-scanner approach. Returns the rect in
+  // fractions of the source plus a confidence score, or null.
+  function convexHull(points) {
+    const pts = points.slice().sort((a, b) => a.x - b.x || a.y - b.y);
+    const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    const lower = [];
+    for (const p of pts) {
+      while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+      lower.push(p);
     }
-    if (statusEl) statusEl.textContent = 'Loading set ' + setId + '...';
-    const entry = await loadSetForMatching(setId, lang);
-    if (statusEl) statusEl.textContent = 'Indexing ' + entry.name + ' (' + entry.cards.length + ' cards)...';
-    await computeSetHashes(entry, (done, total) => {
-      if (statusEl) statusEl.textContent = 'Indexing ' + entry.name + ': ' + done + '/' + total;
-    });
-
-    const hashedCount = entry.cards.filter(c => c.desc).length;
-    if (!hashedCount) {
-      throw new Error('Could not read set card images (possible image/CORS issue). Try OCR/manual number instead.');
+    const upper = [];
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const p = pts[i];
+      while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+      upper.push(p);
     }
-
-    // describe captured image (jittered windows)
-    const capImg = await loadImage(imgDataUrl);
-    const capDescs = artDescriptorsFromSource(capImg, capImg.naturalWidth, capImg.naturalHeight);
-
-    const ranked = entry.cards
-      .filter(c => c.desc)
-      .map(c => ({ ...c, dist: Math.round(artDistanceMin(capDescs, c.desc) * 10) / 10 }))
-      .sort((a,b) => a.dist - b.dist)
-      .slice(0, 6);
-
-    if (statusEl) statusEl.textContent = `Top visual matches from ${entry.name} (${entry.lang.toUpperCase()}). Confirm the right one (no auto-add).`;
-    renderScanMatches(ranked, entry.lang);
-    return ranked;
+    lower.pop(); upper.pop();
+    return lower.concat(upper);
   }
 
-  function renderScanMatches(matches, lang) {
-    const el = els.scanMatches;
-    if (!el) return;
-    if (!matches || !matches.length) {
-      el.innerHTML = '<div class="empty-note">No matches.</div>';
+  function minAreaRect(hull) {
+    let best = null;
+    for (let i = 0; i < hull.length; i++) {
+      const a = hull[i], b = hull[(i + 1) % hull.length];
+      const ang = Math.atan2(b.y - a.y, b.x - a.x);
+      const cos = Math.cos(ang), sin = Math.sin(ang);
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of hull) {
+        const x = p.x * cos + p.y * sin;
+        const y = -p.x * sin + p.y * cos;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      const w = maxX - minX, h = maxY - minY;
+      if (!best || w * h < best.w * best.h) {
+        const cxr = (minX + maxX) / 2, cyr = (minY + maxY) / 2;
+        best = { cx: cxr * cos - cyr * sin, cy: cxr * sin + cyr * cos, w, h, angle: ang };
+      }
+    }
+    if (!best) return null;
+    // Normalize to portrait (the card is taller than wide).
+    if (best.w > best.h) { const t = best.w; best.w = best.h; best.h = t; best.angle += Math.PI / 2; }
+    // Wrap the angle into (-45, 45] degrees: a card is near-upright.
+    while (best.angle > Math.PI / 4) best.angle -= Math.PI / 2;
+    while (best.angle <= -Math.PI / 4) best.angle += Math.PI / 2;
+    return best;
+  }
+
+  function detectCardBox(source) {
+    const w = Math.min(220, source.width);
+    const h = Math.max(1, Math.round(source.height * (w / source.width)));
+    const c = makeCanvas(w, h);
+    const ctx = canvasCtx(c);
+    ctx.drawImage(source, 0, 0, w, h);
+    const d = ctx.getImageData(0, 0, w, h).data;
+    const gray = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) gray[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+    const grad = new Float32Array(w * h);
+    let gSum = 0, gSq = 0;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        const gx = gray[i + 1] - gray[i - 1];
+        const gy = gray[i + w] - gray[i - w];
+        const m = Math.sqrt(gx * gx + gy * gy);
+        grad[i] = m;
+        gSum += m; gSq += m * m;
+      }
+    }
+    const n = w * h;
+    const gMean = gSum / n;
+    const gStd = Math.sqrt(Math.max(0, gSq / n - gMean * gMean));
+    const thresh = Math.max(10, gMean + 1.2 * gStd);
+    const mask = new Uint8Array(n);
+    for (let i = 0; i < n; i++) mask[i] = grad[i] > thresh ? 1 : 0;
+    // dilate once to connect card edges
+    const dil = new Uint8Array(n);
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        if (mask[i] || mask[i - 1] || mask[i + 1] || mask[i - w] || mask[i + w]) dil[i] = 1;
+      }
+    }
+    const seen = new Uint8Array(n);
+    const stack = new Int32Array(n);
+    const candidates = [];
+    for (let start = 0; start < n; start++) {
+      if (!dil[start] || seen[start]) continue;
+      let sp = 0;
+      stack[sp++] = start;
+      seen[start] = 1;
+      const points = [];
+      while (sp) {
+        const i = stack[--sp];
+        const x = i % w, y = (i / w) | 0;
+        points.push({ x, y });
+        if (x > 0 && dil[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack[sp++] = i - 1; }
+        if (x < w - 1 && dil[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack[sp++] = i + 1; }
+        if (y > 0 && dil[i - w] && !seen[i - w]) { seen[i - w] = 1; stack[sp++] = i - w; }
+        if (y < h - 1 && dil[i + w] && !seen[i + w]) { seen[i + w] = 1; stack[sp++] = i + w; }
+      }
+      if (points.length < n * 0.02) continue;
+      const hull = convexHull(points);
+      const rect = minAreaRect(hull);
+      if (!rect) continue;
+      const aspect = Math.min(rect.w, rect.h) / Math.max(rect.w, rect.h);
+      const areaFrac = (rect.w * rect.h) / n;
+      if (aspect < 0.45 || aspect > 0.95) continue; // portrait card-ish
+      if (areaFrac < 0.12) continue;
+      const aspectScore = 1 - Math.min(1, Math.abs(aspect - 0.716) / 0.3);
+      const score = aspectScore * 0.6 + Math.min(1, areaFrac / 0.6) * 0.4;
+      candidates.push({ rect, score, aspect, areaFrac });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => b.score - a.score);
+    const best = candidates[0];
+    return {
+      rect: { cx: best.rect.cx / w, cy: best.rect.cy / h, w: best.rect.w / w, h: best.rect.h / h, angle: best.rect.angle },
+      score: best.score,
+      aspect: best.aspect,
+      areaFrac: best.areaFrac,
+    };
+  }
+
+  // Tighten a capture onto the card if a card-like box is found, else keep it.
+  // The detected rectangle is cropped upright (rotated by -angle), so both the
+  // artwork descriptor and the OCR bands see a straight, centred card.
+  function cardCanvasFrom(source, opts = {}) {
+    const det = detectCardBox(source);
+    const cardLike = det && det.aspect > 0.60 && det.aspect < 0.85;
+    if (det && cardLike && det.score > 0.35 && det.areaFrac > 0.25) {
+      const W = source.width, H = source.height;
+      const rw = Math.max(8, Math.round(det.rect.w * W));
+      const rh = Math.max(8, Math.round(det.rect.h * H));
+      const out = makeCanvas(rw, rh);
+      const ctx = canvasCtx(out);
+      ctx.fillStyle = '#1a1a1a';
+      ctx.fillRect(0, 0, rw, rh);
+      ctx.translate(rw / 2, rh / 2);
+      ctx.rotate(-det.rect.angle);
+      ctx.drawImage(source, -det.rect.cx * W, -det.rect.cy * H);
+      return { canvas: out, used: 'detected card', box: det };
+    }
+    if (opts.guideFractions) {
+      const g = opts.guideFractions;
+      const sx = Math.round(g.x * source.width), sy = Math.round(g.y * source.height);
+      const sw = Math.max(8, Math.round(g.w * source.width)), sh = Math.max(8, Math.round(g.h * source.height));
+      const out = makeCanvas(sw, sh);
+      canvasCtx(out).drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh);
+      return { canvas: out, used: 'alignment frame', box: det };
+    }
+    return { canvas: source, used: 'full frame', box: det };
+  }
+
+  // Projection-profile deskew: rotate by the angle that makes text lines
+  // sharpest horizontally. Without this, a card held at an angle OCRs to mush.
+  function deskewCanvas(source, maxAngle = 20) {
+    const w = source.width, h = source.height;
+    const small = makeCanvas(120, Math.round(h * 120 / w));
+    const sctx = canvasCtx(small);
+    sctx.drawImage(source, 0, 0, small.width, small.height);
+    const base = sctx.getImageData(0, 0, small.width, small.height);
+    const grayAt = (buf, ww, hh, angleDeg) => {
+      // render the grayscale buffer rotated by angle, return horizontal projection variance
+      const rad = angleDeg * Math.PI / 180;
+      const cos = Math.cos(rad), sin = Math.sin(rad);
+      const proj = new Float64Array(hh);
+      for (let y = 0; y < hh; y++) {
+        for (let x = 0; x < ww; x++) {
+          const i = (y * ww + x) * 4;
+          const g = 0.299 * buf[i] + 0.587 * buf[i + 1] + 0.114 * buf[i + 2];
+          const dx = x - ww / 2, dy = y - hh / 2;
+          const nx = Math.round(dx * cos - dy * sin + ww / 2);
+          const ny = Math.round(dx * sin + dy * cos + hh / 2);
+          if (nx < 0 || ny < 0 || nx >= ww || ny >= hh) continue;
+          proj[ny] += g;
+        }
+      }
+      let mean = 0;
+      for (const v of proj) mean += v;
+      mean /= hh;
+      let vsum = 0;
+      for (const v of proj) vsum += (v - mean) * (v - mean);
+      return vsum / hh;
+    };
+    let bestAngle = 0, bestScore = -1;
+    for (let a = -maxAngle; a <= maxAngle; a += 2) {
+      const score = grayAt(base.data, small.width, small.height, a);
+      if (score > bestScore) { bestScore = score; bestAngle = a; }
+    }
+    if (!bestAngle) return source;
+    const rad = bestAngle * Math.PI / 180;
+    const cos = Math.abs(Math.cos(rad)), sin = Math.abs(Math.sin(rad));
+    const outW = Math.round(w * cos + h * sin);
+    const outH = Math.round(w * sin + h * cos);
+    const pad = Math.round(Math.max(outW, outH) * 0.06);
+    const out = makeCanvas(outW + 2 * pad, outH + 2 * pad);
+    const ctx = canvasCtx(out);
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.translate(out.width / 2, out.height / 2);
+    ctx.rotate(rad);
+    ctx.drawImage(source, -w / 2, -h / 2);
+    // Re-tighten: rotation adds background around the card.
+    const rebox = detectCardBox(out);
+    if (rebox && rebox.score > 0.35 && rebox.w * rebox.h > 0.25) {
+      const c = makeCanvas(rebox.w * out.width, rebox.h * out.height);
+      canvasCtx(c).drawImage(out, rebox.x * out.width, rebox.y * out.height, c.width, c.height, 0, 0, c.width, c.height);
+      return c;
+    }
+    return out;
+  }
+
+  // ---- catalog index ----------------------------------------------------------
+  async function scanLoadIndex() {
+    if (scanState.index) return scanState.index;
+    if (scanState.indexLoading) return scanState.indexLoading;
+    scanState.indexLoading = (async () => {
+      const [meta, table, emb] = await Promise.all([
+        fetchJson(SCAN_INDEX_DIR + 'meta.json'),
+        fetchJson(SCAN_INDEX_DIR + 'cards.json'),
+        fetch(SCAN_INDEX_DIR + 'embeddings.bin').then(r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status} for embeddings.bin`);
+          return r.arrayBuffer();
+        }),
+      ]);
+      const data = new Int8Array(emb);
+      const dim = Number(meta.dim) || 0;
+      const count = Number(meta.count) || 0;
+      if (!dim || !count || data.length !== dim * count) {
+        throw new Error(`Art index is inconsistent (${data.length} bytes for ${count} cards x ${dim} dims). Rebuild it with tools/scan-index/build-index.mjs.`);
+      }
+      const sets = (table.sets || []).map(([id, name, prefix]) => ({ id, name, prefix }));
+      const cards = (table.cards || []).map(([id, name, setIdx, localId]) => {
+        const set = sets[setIdx] || { id: '', name: '', prefix: '' };
+        return { id, name, localId, setId: set.id, setName: set.name, image: set.prefix && localId ? set.prefix + localId : '' };
+      });
+      const norms = new Float32Array(count);
+      for (let r = 0; r < count; r++) {
+        let s = 0;
+        const off = r * dim;
+        for (let i = 0; i < dim; i++) { const v = data[off + i]; s += v * v; }
+        norms[r] = Math.sqrt(s) || 1;
+      }
+      scanState.nameDict = [...new Set(cards.map(c => c.name).filter(Boolean))];
+      scanState.index = { meta, data, dim, count, cards, norms, byId: new Map(cards.map(c => [c.id, c])) };
+      return scanState.index;
+    })();
+    try { return await scanState.indexLoading; } catch (err) { scanState.indexLoading = null; throw err; }
+  }
+
+  // Cosine similarity of int8 queries against every indexed card.
+  // Per-vector quantization scales cancel in cosine, so int8 compare is exact
+  // up to rounding. Several shifted query windows are tried per card and the
+  // best kept (captures rarely align the artwork window perfectly).
+  // Returns the best `k` rows sorted best-first.
+  function scanNearestArt(queries, k = 60) {
+    const qs = Array.isArray(queries) ? queries : [queries];
+    const { data, dim, count, norms } = scanState.index;
+    const qn = qs.map(q => {
+      let s = 0;
+      for (let i = 0; i < dim; i++) s += q[i] * q[i];
+      return Math.sqrt(s) || 1;
+    });
+    const scores = new Float32Array(count);
+    for (let r = 0; r < count; r++) {
+      const off = r * dim;
+      let best = -Infinity;
+      for (let qi = 0; qi < qs.length; qi++) {
+        const q = qs[qi];
+        let dot = 0;
+        for (let i = 0; i < dim; i++) dot += q[i] * data[off + i];
+        const s = dot / (qn[qi] * norms[r]);
+        if (s > best) best = s;
+      }
+      scores[r] = best;
+    }
+    const order = Array.from({ length: count }, (_, i) => i);
+    order.sort((a, b) => scores[b] - scores[a]);
+    return order.slice(0, k).map(row => ({ row, score: scores[row] }));
+  }
+
+  // ---- embedding model (ONNX Runtime Web) -------------------------------------
+  async function scanEnsureModel() {
+    if (scanState.model) return scanState.model;
+    if (scanState.modelLoading) return scanState.modelLoading;
+    scanState.modelLoading = (async () => {
+      const ort = window.ort;
+      if (!ort) throw new Error('ONNX Runtime did not load. Check the connection and reload, or scan by name/number.');
+      ort.env.wasm.numThreads = 1; // GitHub Pages has no COOP/COEP headers for threads
+      ort.env.wasm.wasmPaths = SCAN_ORT_CDN;
+      const session = await ort.InferenceSession.create(SCAN_MODEL_PATH, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+      scanState.model = session;
+      return session;
+    })();
+    try { return await scanState.modelLoading; } catch (err) { scanState.modelLoading = null; throw err; }
+  }
+
+  // Must mirror tools/scan-index/build-index.mjs exactly: canonical 210x294
+  // card, artwork window, 224x224 stretch, ImageNet normalization, CLS token,
+  // L2 normalize, int8 quantize. `dy` shifts the artwork window vertically so
+  // several query windows can be tried per capture.
+  async function scanEmbedCanvas(cardCanvas, dy = 0) {
+    const session = await scanEnsureModel();
+    const canon = makeCanvas(SCAN_CANON_W, SCAN_CANON_H);
+    canvasCtx(canon).drawImage(cardCanvas, 0, 0, SCAN_CANON_W, SCAN_CANON_H);
+    const y0 = Math.min(0.40, Math.max(0, SCAN_ART.y0 + dy));
+    const y1 = Math.min(0.70, Math.max(0.20, SCAN_ART.y1 + dy));
+    const ax = Math.round(SCAN_ART.x0 * SCAN_CANON_W), ay = Math.round(y0 * SCAN_CANON_H);
+    const aw = Math.round((SCAN_ART.x1 - SCAN_ART.x0) * SCAN_CANON_W);
+    const ah = Math.round((y1 - y0) * SCAN_CANON_H);
+    const S = SCAN_INPUT.size;
+    const input = makeCanvas(S, S);
+    canvasCtx(input).drawImage(canon, ax, ay, aw, ah, 0, 0, S, S);
+    const pxData = canvasCtx(input).getImageData(0, 0, S, S).data;
+    const px = new Float32Array(3 * S * S);
+    for (let i = 0; i < S * S; i++) {
+      for (let c = 0; c < 3; c++) {
+        px[c * S * S + i] = (pxData[i * 4 + c] / 255 - SCAN_INPUT.mean[c]) / SCAN_INPUT.std[c];
+      }
+    }
+    const tensor = new window.ort.Tensor('float32', px, [1, 3, S, S]);
+    const out = await session.run({ pixel_values: tensor });
+    const hidden = out.last_hidden_state;
+    if (!hidden) throw new Error('Art model returned no embedding.');
+    const dim = hidden.dims[hidden.dims.length - 1];
+    const v = new Float32Array(dim);
+    for (let i = 0; i < dim; i++) v[i] = hidden.data[i];
+    let norm = 0;
+    for (let i = 0; i < dim; i++) norm += v[i] * v[i];
+    norm = Math.sqrt(norm) || 1;
+    let maxAbs = 0;
+    for (let i = 0; i < dim; i++) { v[i] /= norm; maxAbs = Math.max(maxAbs, Math.abs(v[i])); }
+    const scale = maxAbs > 0 ? 127 / maxAbs : 0;
+    const q = new Int8Array(dim);
+    for (let i = 0; i < dim; i++) q[i] = Math.max(-127, Math.min(127, Math.round(v[i] * scale)));
+    return q;
+  }
+
+  // ---- OCR --------------------------------------------------------------------
+  async function scanEnsureOcr(lang) {
+    if (!window.Tesseract) throw new Error('Tesseract.js did not load. Check the connection and reload.');
+    const l = String(lang || 'eng');
+    if (scanState.ocrWorker && scanState.ocrWorkerLang === l) return scanState.ocrWorker;
+    if (scanState.ocrWorker) { try { await scanState.ocrWorker.terminate(); } catch (_) { /* ignore */ } scanState.ocrWorker = null; }
+    scanSetStatus(`Loading OCR language data (${l})...`);
+    scanState.ocrWorker = await window.Tesseract.createWorker(l, 1, {
+      logger: m => {
+        if (m.status) scanSetStatus(`OCR (${l}): ${m.status}${m.progress ? ' ' + Math.round(m.progress * 100) + '%' : ''}`);
+      },
+    });
+    scanState.ocrWorkerLang = l;
+    return scanState.ocrWorker;
+  }
+
+  async function scanOcrCanvas(canvas, { psm = 7, whitelist = '' } = {}) {
+    const worker = await scanEnsureOcr(els.scanOcrLangSelect?.value || 'eng');
+    try {
+      await worker.setParameters({
+        tessedit_pageseg_mode: String(psm),
+        preserve_interword_spaces: '1',
+        tessedit_char_whitelist: whitelist || '',
+      });
+    } catch (_) { /* keep defaults */ }
+    const { data } = await worker.recognize(canvas);
+    const text = String(data?.text || '').replace(/\r/g, '\n');
+    const lines = text.split('\n').map(s => s.trim()).filter(Boolean);
+    return { text, lines, conf: Number(data?.confidence) || 0 };
+  }
+
+  const NAME_BAND = { left: 0.03, top: 0.03, right: 0.28, bottom: 0.865 };
+  const BODY_BAND = { left: 0.04, top: 0.47, right: 0.04, bottom: 0.20 };
+  const NUMBER_BAND = { left: 0.02, top: 0.875, right: 0.02, bottom: 0.015 };
+
+  // ---- text parsing -----------------------------------------------------------
+  function scanCleanName(raw) {
+    let s = String(raw || '').toUpperCase();
+    s = s.replace(/[^A-Z0-9' .&:\-]/g, ' ');
+    s = s.replace(/\bHP\s*\d+\b/g, ' ').replace(/\b\d+\s*HP\b/g, ' ');
+    s = s.replace(/\b(BASIC|STAGE\s*\d|EVOLVES?\s+FROM|LV\.?\s*\d+)\b/g, ' ');
+    s = s.replace(/\b\d+\b/g, ' '); // bare numbers are HP / level noise
+    s = s.replace(/\s+/g, ' ').trim();
+    const words = s.split(' ').filter(w => /[A-Z]{1,}/.test(w)).slice(0, 4);
+    return words.join(' ');
+  }
+
+  function levenshtein(a, b) {
+    if (a === b) return 0;
+    const m = a.length, n = b.length;
+    if (!m) return n;
+    if (!n) return m;
+    let prev = new Array(n + 1);
+    let cur = new Array(n + 1);
+    for (let j = 0; j <= n; j++) prev[j] = j;
+    for (let i = 1; i <= m; i++) {
+      cur[0] = i;
+      for (let j = 1; j <= n; j++) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      }
+      [prev, cur] = [cur, prev];
+    }
+    return prev[n];
+  }
+
+  function scanFuzzyNames(raw, limit = 5) {
+    const targetWords = norm(raw).split(' ').filter(Boolean);
+    if (!targetWords.length) return [];
+    const out = [];
+    for (const name of scanState.nameDict) {
+      const candWords = norm(name).split(' ').filter(Boolean);
+      if (!candWords.length) continue;
+      const cand = candWords.join(' ');
+      // Slide the candidate over every same-length window of the OCR text, so
+      // noise around the real name ("LED: CHARIZARD BEY:") does not count
+      // against it.
+      let best = 0;
+      for (const size of new Set([candWords.length, Math.max(1, candWords.length - 1), candWords.length + 1])) {
+        for (let s = 0; s + size <= targetWords.length; s++) {
+          const win = targetWords.slice(s, s + size).join(' ');
+          if (Math.abs(win.length - cand.length) > 6) continue;
+          const dist = levenshtein(win, cand);
+          const score = 1 - dist / Math.max(win.length, cand.length);
+          if (score > best) best = score;
+        }
+      }
+      if (best < 0.5) continue;
+      out.push({ name, score: Math.round(best * 100) / 100 });
+    }
+    out.sort((a, b) => b.score - a.score || a.name.length - b.name.length);
+    // collapse near-identical names (same text after normalization)
+    const seen = new Set();
+    return out.filter(m => { const k = norm(m.name); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, limit);
+  }
+
+  // Parse every collector-number reading from OCR text. Nothing is accepted
+  // here: validation against real set data happens in the NUMBER stage.
+  function parseNumberReadings(text) {
+    const raw = String(text || '').toUpperCase();
+    const fractions = [];
+    for (const m of raw.matchAll(/(\d{1,3})\s*\/\s*(\d{1,3})/g)) {
+      fractions.push({ number: Number(m[1]), total: Number(m[2]), text: m[0].replace(/\s+/g, '') });
+    }
+    const codes = [];
+    for (const m of raw.matchAll(/\b([A-Z0-9]{2,5})\b/g)) {
+      const t = m[1];
+      if (/^\d+$/.test(t)) continue;
+      // digit->letter fixes for the usual OCR confusions in set codes
+      const fixed = t.replace(/0/g, 'O').replace(/1/g, 'I').replace(/5/g, 'S').replace(/8/g, 'B').replace(/2/g, 'Z').replace(/4/g, 'A').replace(/6/g, 'G').replace(/7/g, 'T');
+      if (!/^[A-Z]{2,5}$/.test(fixed)) continue;
+      codes.push(fixed);
+    }
+    return { fractions, codes, raw };
+  }
+
+  // ---- set metadata (abbreviations + printed totals) ---------------------------
+  async function scanLoadSetMeta() {
+    if (scanState.setMeta) return scanState.setMeta;
+    if (scanState.setMetaLoading) return scanState.setMetaLoading;
+    scanState.setMetaLoading = (async () => {
+      const lang = els.scanApiLangSelect?.value || 'en';
+      const cacheKey = SCAN_SET_META_KEY + ':' + lang;
+      try {
+        const cached = JSON.parse(localStorage.getItem(cacheKey) || 'null');
+        if (cached && Array.isArray(cached.sets) && Date.now() - cached.at < 14 * 24 * 3600 * 1000) {
+          scanState.setMeta = new Map(cached.sets);
+          return scanState.setMeta;
+        }
+      } catch (_) { /* ignore */ }
+      const sets = await fetchJson(`${API_BASE}/${encodeURIComponent(lang)}/sets`);
+      const rows = (Array.isArray(sets) ? sets : []).map(s => [String(s.id || '').toLowerCase(), {
+        id: String(s.id || '').toLowerCase(),
+        name: s.name || '',
+        official: Number(s.cardCount?.official) || 0,
+        total: Number(s.cardCount?.total) || 0,
+        abbr: String(s.abbreviation?.official || '').toUpperCase(),
+      }]).filter(([id]) => id);
+      scanState.setMeta = new Map(rows);
+      try { localStorage.setItem(cacheKey, JSON.stringify({ at: Date.now(), sets: rows })); } catch (_) { /* quota */ }
+      return scanState.setMeta;
+    })();
+    try { return await scanState.setMetaLoading; } catch (err) { scanState.setMetaLoading = null; throw err; }
+  }
+
+  // ---- identification pipeline -------------------------------------------------
+  const SCAN_WEIGHTS = { art: 0.55, name: 0.30, text: 0.15 };
+
+  function scanNewCandidate(id) {
+    return { id, art: 0, name: 0, text: 0, number: 0, reasons: [] };
+  }
+
+  function scanTotal(c) {
+    let sum = 0, wsum = 0;
+    if (c.art > 0) { sum += SCAN_WEIGHTS.art * c.art; wsum += SCAN_WEIGHTS.art; }
+    if (c.name > 0) { sum += SCAN_WEIGHTS.name * c.name; wsum += SCAN_WEIGHTS.name; }
+    if (c.text > 0) { sum += SCAN_WEIGHTS.text * c.text; wsum += SCAN_WEIGHTS.text; }
+    let base = wsum ? sum / wsum : 0;
+    // A name-only guess is never as trustworthy as an art-verified one.
+    if (c.art <= 0) base *= 0.72;
+    return Math.min(1, base + c.number * 0.08);
+  }
+
+  async function scanIdentify(cardCanvas) {
+    const started = Date.now();
+    const report = { quality: null, name: null, art: null, text: null, number: null, rejected: [] };
+    const index = await scanLoadIndex();
+
+    const quality = analyzeCapture(cardCanvas);
+    report.quality = quality;
+    if (!quality.ok) {
+      return { ok: false, kind: 'quality', report, message: 'The picture is unusable: ' + quality.reasons.join('; ') + '.' };
+    }
+
+    const candidates = new Map();
+    const bump = (card, field, value, reason) => {
+      if (!card) return;
+      let c = candidates.get(card.id);
+      if (!c) { c = scanNewCandidate(card.id); candidates.set(card.id, c); }
+      if (value > c[field]) c[field] = value;
+      if (reason) c.reasons.push(reason);
+    };
+
+    // ---- 1 NAME -------------------------------------------------------------
+    let nameStage;
+    try {
+      const attempts = [];
+      const bands = [NAME_BAND, { left: 0.02, top: 0.02, right: 0.20, bottom: 0.83 }];
+      let good = false;
+      for (const bandRel of bands) {
+        for (const invert of [false, true]) {
+          const band = cropRegion(cardCanvas, bandRel, 110);
+          preprocessForOcr(band, { invert });
+          const ocr = await scanOcrCanvas(band, { psm: 7, whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789' .&:-" });
+          const cleaned = scanCleanName(ocr.text);
+          const matches = scanFuzzyNames(cleaned);
+          attempts.push({ invert, ocr, cleaned, matches, best: matches[0] || null });
+          if (matches[0] && matches[0].score >= 0.85) { good = true; break; }
+        }
+        if (good) break;
+      }
+      attempts.sort((a, b) => (b.best?.score || 0) - (a.best?.score || 0) || b.ocr.conf - a.ocr.conf);
+      const win = attempts[0];
+      const accepted = win?.best && win.best.score >= SCAN_NAME_THRESHOLD;
+      nameStage = {
+        raw: win?.ocr.text || '',
+        cleaned: win?.cleaned || '',
+        matches: win?.matches || [],
+        accepted: !!accepted,
+        best: win?.best || null,
+      };
+      if (accepted) {
+        for (const m of nameStage.matches.slice(0, 2)) {
+          if (m.score < SCAN_NAME_THRESHOLD) continue;
+          for (const card of index.cards) {
+            if (norm(card.name) === norm(m.name)) bump(card, 'name', m.score, `name "${m.name}" ${m.score}`);
+          }
+        }
+      }
+    } catch (err) {
+      nameStage = { error: String(err.message || err), accepted: false, matches: [] };
+    }
+    report.name = nameStage;
+
+    // ---- 2 ART --------------------------------------------------------------
+    let artStage;
+    try {
+      const queries = [];
+      for (const dy of [-0.04, 0, 0.04]) queries.push(await scanEmbedCanvas(cardCanvas, dy));
+      const top = scanNearestArt(queries, 60);
+      for (const t of top) {
+        const card = index.cards[t.row];
+        bump(card, 'art', t.score, null);
+      }
+      artStage = {
+        best: top[0] ? { id: index.cards[top[0].row].id, name: index.cards[top[0].row].name, score: Math.round(top[0].score * 1000) / 1000 } : null,
+        top: top.slice(0, 10).map(t => ({ id: index.cards[t.row].id, name: index.cards[t.row].name, score: Math.round(t.score * 1000) / 1000 })),
+      };
+    } catch (err) {
+      artStage = { error: String(err.message || err) };
+    }
+    report.art = artStage;
+
+    let ranked = [...candidates.values()].map(c => ({ ...c, card: index.byId.get(c.id), total: 0 }))
+      .filter(c => c.card)
+      .map(c => ({ ...c, total: scanTotal(c) }))
+      .sort((a, b) => b.total - a.total);
+
+    // Two printings of the same artwork (e.g. Base Set vs Base Set 2) can tie
+    // on art forever; that is exactly when the later stages must run.
+    const twinClose = () => {
+      if (ranked.length < 2) return false;
+      const a = ranked[0], b = ranked[1];
+      return norm(a.card.name) === norm(b.card.name) && Math.abs(a.art - b.art) < 0.02;
+    };
+
+    const ambiguous = () => {
+      const top = ranked[0];
+      if (!top) return true;
+      if (twinClose()) return true;
+      if (top.total < SCAN_CONFIDENT_TOTAL) return true;
+      // Art alone is only trusted when it is very strong (no name/text backup).
+      if (top.name <= 0 && top.art < 0.8) return true;
+      if (ranked[1] && top.total - ranked[1].total < 0.05) return true;
+      return false;
+    };
+
+    // ---- 3 TEXT (only when name+art do not settle it) -------------------------
+    if (ambiguous()) {
+      let textStage;
+      try {
+        const band = cropRegion(cardCanvas, BODY_BAND, 420);
+        preprocessForOcr(band, { invert: false });
+        const ocr = await scanOcrCanvas(band, { psm: 6 });
+        const bodyNorm = norm(ocr.text);
+        const shortlist = ranked.slice(0, 12);
+        const hitsByCard = new Map();
+        await mapLimit(shortlist, 4, async (c) => {
+          try {
+            const detail = await getCardDetail(c.card.id, 'en');
+            const mechNames = [
+              ...(detail.abilities || []).map(a => a.name),
+              ...(detail.attacks || []).map(a => a.name),
+            ].filter(n => n && norm(n).length >= 4);
+            const hits = mechNames.filter(n => bodyNorm.includes(norm(n)));
+            hitsByCard.set(c.card.id, { hits, score: mechNames.length ? Math.min(1, hits.length / Math.min(3, mechNames.length)) : 0 });
+          } catch (_) { /* skip */ }
+        });
+        for (const [id, h] of hitsByCard) {
+          if (h.score <= 0) continue;
+          ranked = ranked.map(c => {
+            if (c.id !== id) return c;
+            const next = { ...c, text: h.score };
+            next.reasons = [...c.reasons, `text ${h.hits.length} hit${h.hits.length === 1 ? '' : 's'}${h.hits.length ? ' (' + h.hits.slice(0, 2).join(', ') + ')' : ''}`];
+            return next;
+          });
+        }
+        ranked = ranked.map(c => ({ ...c, total: scanTotal(c) })).sort((a, b) => b.total - a.total);
+        textStage = {
+          raw: ocr.text,
+          hitCards: [...hitsByCard.entries()].filter(([, h]) => h.hits.length).map(([id, h]) => ({ id, hits: h.hits })),
+        };
+      } catch (err) {
+        textStage = { error: String(err.message || err) };
+      }
+      report.text = textStage;
+    } else {
+      report.text = { skipped: 'name + art were already decisive' };
+    }
+
+    // ---- 4 NUMBER (last resort) ---------------------------------------------
+    if (ambiguous()) {
+      let numberStage;
+      try {
+        const setMeta = await scanLoadSetMeta();
+        const attempts = [];
+        for (const invert of [false, true]) {
+          const band = cropRegion(cardCanvas, NUMBER_BAND, 90);
+          preprocessForOcr(band, { invert });
+          const ocr = await scanOcrCanvas(band, { psm: 7, whitelist: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz/.- " });
+          const parsed = parseNumberReadings(ocr.text);
+          attempts.push({ invert, ocr, parsed });
+        }
+        const fractions = [...new Map(attempts.flatMap(a => a.parsed.fractions).map(f => [f.text, f])).values()];
+        const codes = [...new Set(attempts.flatMap(a => a.parsed.codes))];
+        const resolved = [];
+        const rejected = [];
+        for (const f of fractions) {
+          const setMatches = [...setMeta.values()].filter(s => (s.official === f.total || s.total === f.total) && f.number <= Math.max(s.total, s.official));
+          if (!setMatches.length) { rejected.push(`${f.text}: no TCGdex set is printed with total ${f.total}`); continue; }
+          const codeMatch = setMatches.find(s => codes.includes(s.abbr));
+          if (codeMatch) resolved.push({ setId: codeMatch.id, setName: codeMatch.name, localId: f.number, why: `${f.text} + code ${codeMatch.abbr}` });
+          else resolved.push(...setMatches.slice(0, 4).map(s => ({ setId: s.id, setName: s.name, localId: f.number, why: `${f.text} (total matches ${s.id})` })));
+        }
+        if (!resolved.length) {
+          const knownAbbrs = new Set([...setMeta.values()].map(s => s.abbr).filter(Boolean));
+          for (const code of codes) if (!knownAbbrs.has(code)) rejected.push(`set code "${code}" is not a known printed set code`);
+        }
+        for (const r of resolved) {
+          ranked = ranked.map(c => {
+            const card = c.card;
+            if (!card) return c;
+            if (card.setId === r.setId && String(Number(card.localId)) === String(Number(r.localId))) {
+              return { ...c, number: Math.max(c.number, 1), reasons: [...c.reasons, `number ${r.localId} matches ${r.setId} (${r.why})`] };
+            }
+            return c;
+          });
+        }
+        numberStage = {
+          raw: attempts.map(a => a.ocr.text).filter(Boolean).join(' | '),
+          fractions, codes, resolved, rejected,
+          accepted: resolved.length > 0,
+        };
+      } catch (err) {
+        numberStage = { error: String(err.message || err) };
+      }
+      report.number = numberStage;
+      ranked = ranked.map(c => ({ ...c, total: scanTotal(c) })).sort((a, b) => b.total - a.total);
+    } else {
+      report.number = { skipped: 'already decisive' };
+    }
+
+    const ms = Date.now() - started;
+    report.ms = ms;
+    if (els.scanOcrText) {
+      const debug = [
+        report.name?.raw ? 'NAME BAND:\n' + report.name.raw : '',
+        report.text?.raw ? 'BODY TEXT:\n' + report.text.raw : '',
+        report.number?.raw ? 'NUMBER BAND:\n' + report.number.raw : '',
+      ].filter(Boolean).join('\n\n');
+      els.scanOcrText.textContent = debug || '(no OCR text read)';
+    }
+    if (!ranked.length) {
+      return { ok: false, kind: 'no-candidates', report, message: 'Nothing in the catalog matched. No stage produced a valid candidate.' };
+    }
+    const best = ranked[0];
+    // Strict acceptance: a real signal must back the top card - a name match,
+    // a strong artwork match, matched mechanic text, or a validated number.
+    const verified = best.name >= SCAN_NAME_THRESHOLD || best.art >= 0.70 || best.number > 0 || best.text >= 0.34;
+    if (!verified || best.total < 0.50) {
+      const why = [
+        best.name ? `name ${Math.round(best.name * 100)}%` : 'no name match',
+        best.art ? `art ${Math.round(best.art * 100)}%` : 'no art match',
+        best.text ? `text ${Math.round(best.text * 100)}%` : 'no text match',
+        best.number ? 'number matched' : 'no number match',
+      ].join(', ');
+      return {
+        ok: false,
+        kind: 'low-confidence',
+        report,
+        ranked: ranked.slice(0, 8),
+        message: `Weak match only: ${best.card.name} (${best.card.setName} #${best.card.localId}) with ${why}. Not confident enough to trust.`,
+      };
+    }
+    return { ok: true, report, ranked: ranked.slice(0, 12), best };
+  }
+
+  // ---- results rendering --------------------------------------------------------
+  function scanEvidenceLine(c) {
+    const bits = [];
+    if (c.name > 0) bits.push(`NAME ${Math.round(c.name * 100)}%`);
+    if (c.art > 0) bits.push(`ART ${Math.round(c.art * 100)}%`);
+    else bits.push('NO ART CHECK');
+    if (c.text > 0) bits.push(`TEXT ${Math.round(c.text * 100)}%`);
+    if (c.number > 0) bits.push('NUMBER ✓');
+    return bits.join(' • ') || 'candidate';
+  }
+
+  function renderScanReport(report) {
+    if (!els.scanStageReport) return;
+    if (!report) { els.scanStageReport.innerHTML = ''; return; }
+    const rows = [];
+    const stageRow = (label, value, tone) => value ? `<div class="scan-stage-row ${tone || ''}"><span class="scan-stage-label">${label}</span><span class="scan-stage-value">${esc(value)}</span></div>` : '';
+    if (report.quality) {
+      rows.push(stageRow('CAPTURE', report.quality.ok
+        ? `ok (brightness ${Math.round(report.quality.mean)}, focus ${report.quality.focus.toFixed(1)}, detail ${(report.quality.edgeDensity * 100).toFixed(1)}%)`
+        : report.quality.reasons.join('; '), report.quality.ok ? 'is-ok' : 'is-bad'));
+    }
+    const n = report.name;
+    if (n) {
+      const m = n.best ? `closest "${n.best.name}" ${n.best.score}` : 'no name match';
+      rows.push(stageRow('NAME', `${n.raw ? '"' + n.raw.replace(/\s+/g, ' ').trim() + '" → ' : ''}${m}${n.accepted ? '' : ' (rejected: below ' + SCAN_NAME_THRESHOLD + ')'}`, n.accepted ? 'is-ok' : 'is-bad'));
+    }
+    const a = report.art;
+    if (a) {
+      rows.push(stageRow('ART', a.error ? a.error : a.best ? `best ${a.best.name} (${a.best.id}) ${a.best.score}` : 'no art match', a.best ? 'is-ok' : 'is-bad'));
+    }
+    const t = report.text;
+    if (t) rows.push(stageRow('TEXT', t.skipped ? t.skipped : t.error ? t.error : `${t.hitCards.length} candidate(s) matched attack/ability names`, t.skipped ? 'is-skip' : (t.hitCards?.length ? 'is-ok' : 'is-bad')));
+    const nb = report.number;
+    if (nb) {
+      let val;
+      if (nb.skipped) val = nb.skipped;
+      else if (nb.error) val = nb.error;
+      else if (nb.accepted) val = nb.resolved.slice(0, 2).map(r => `${r.setId} #${r.localId}`).join(', ');
+      else val = [nb.raw ? `read "${nb.raw.replace(/\s+/g, ' ').trim()}"` : 'no number read', ...nb.rejected].join('; ') || 'nothing valid';
+      rows.push(stageRow('NUMBER', val, nb.skipped ? 'is-skip' : (nb.accepted ? 'is-ok' : 'is-bad')));
+    }
+    els.scanStageReport.innerHTML = rows.join('');
+  }
+
+  function renderScanMatches(result) {
+    if (!els.scanMatches) return;
+    if (!result) { els.scanMatches.innerHTML = '<div class="empty-note small">Scan a card to see matches.</div>'; return; }
+    if (!result.ok) {
+      const ranked = result.ranked || [];
+      els.scanMatches.innerHTML = `
+        <div class="scan-fail">
+          <div class="scan-fail-title">NO CONFIDENT MATCH</div>
+          <div class="scan-fail-body">${esc(result.message || 'The scan did not produce a valid card.')}</div>
+          ${ranked.length ? `<div class="scan-fail-sub">Closest guesses (not trusted): ${ranked.slice(0, 4).map(c => `${esc(c.card.name)} ${Math.round(c.total * 100)}%`).join(', ')}</div>` : ''}
+        </div>`;
       return;
     }
-    // Confidence comes from the margin over the runner-up, not the absolute
-    // distance: correct picks separate cleanly, wrong ones barely do.
-    const bestDist = matches[0] ? matches[0].dist : Infinity;
-    const secondDist = matches[1] ? matches[1].dist : Infinity;
-    const margin = Number.isFinite(secondDist) && bestDist > 0 ? secondDist / bestDist : Infinity;
-    const uncertain = margin < 1.2;
-    el.innerHTML = (uncertain ? '<div class="empty-note small" style="grid-column:1/-1;color:#8a4a10;">Low confidence match. Check the card/set before adding.</div>' : '') + matches.map((m, i) => {
-      const inColl = !!(store.printings[m.id] && isOwnedPrinting(store.printings[m.id]));
+  // Card thumbnails come in two shapes: catalog entries store an image
+    // prefix (append /low.webp); fetched TCGdex details store a full URL.
+    function scanCardThumb(card) {
+      const img = String(card?.image || '');
+      if (!img) return '';
+      if (/\.(webp|png|jpe?g)$/i.test(img)) return img;
+      return img + '/low.webp';
+    }
+
+    els.scanMatches.innerHTML = result.ranked.map((c, i) => {
+      const card = c.card;
+      const inColl = !!(store.printings[card.id] && isOwnedPrinting(store.printings[card.id]));
+      const thumb = scanCardThumb(card);
+      const setName = card.setName || card.set?.name || '';
       return `
         <div class="scan-match-card ${i === 0 ? 'is-best' : ''}">
-          <img class="scan-match-img" src="${esc(m.image)}" alt="${esc(m.name)}" loading="lazy" />
-          <div class="scan-match-name">${esc(m.name)}</div>
-          <div class="scan-match-sub">#${esc(m.localId)} • ${esc(m.id)}</div>
-          <div class="scan-match-score">${i === 0 && uncertain ? 'LOW CONFIDENCE • ' : ''}match dist: ${m.dist}</div>
+          ${thumb ? `<img class="scan-match-img" src="${esc(thumb)}" alt="${esc(card.name)}" loading="lazy" />` : ''}
+          <div class="scan-match-name">${esc(card.name)}</div>
+          <div class="scan-match-sub">${esc(setName)} #${esc(card.localId || '?')}</div>
+          <div class="scan-match-score">${esc(scanEvidenceLine(c))}</div>
           <div class="scan-match-actions">
-            <button class="mini-btn primary scan-match-add" data-id="${esc(m.id)}" data-lang="${esc(lang || 'en')}">${inColl ? 'ADD +1' : 'ADD'}</button>
+            <button class="mini-btn primary scan-match-add" data-id="${esc(card.id)}">${inColl ? 'ADD +1' : 'ADD'}</button>
             ${inColl ? '<span class="badge badge-owned">OWNED</span>' : ''}
           </div>
         </div>`;
     }).join('');
-
-    $$('.scan-match-add', el).forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const id = btn.getAttribute('data-id');
-        const lang = btn.getAttribute('data-lang') || 'en';
-        btn.disabled = true;
-        btn.textContent = '...';
-        try {
-          const p = await addPrintingById(id, lang, 'visual-match');
-          btn.textContent = 'ADDED';
-          addScanLog({ status: 'good', title: 'Added: ' + (p?.name || id), text: `${p?.set?.name || ''} #${p?.localId || ''} (${String(lang).toUpperCase()}, ${id})`, imgData: p?.image || '' });
-          refreshAfterChange();
-        } catch (err) {
-          console.error(err);
-          btn.textContent = 'ERR';
-          btn.disabled = false;
-          addScanLog({ status: 'warn', title: 'Add failed', text: `Could not add ${id}: ${err.message || err}`, imgData: '' });
-        }
-      });
+    $$('.scan-match-add', els.scanMatches).forEach(btn => {
+      btn.addEventListener('click', () => scanAddMatch(btn.getAttribute('data-id'), btn));
     });
   }
 
-  // -------------------- SCANNER --------------------
-  function isMobileLayout() { return window.matchMedia('(max-width: 700px)').matches; }
-
-  function openScanner() {
-    els.scannerDrawer.classList.remove('hidden');
-    els.scannerDrawer.setAttribute('aria-hidden', 'false');
-    document.body.classList.add('scanner-open');
-    populateSetContextList().catch(() => {});
-    if (isMobileLayout()) {
-      // Full-screen overlay on phones: start at the top, don't move the page.
-      els.scannerDrawer.scrollTop = 0;
-    } else {
-      els.scannerDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  }
-
-  // The Set Context datalist lists real set names, so the field is usable
-  // without knowing TCGdex IDs. Populated lazily per database language.
-  async function populateSetContextList() {
-    const list = document.getElementById('scanSetContextList');
-    if (!list) return;
+  async function scanAddMatch(id, btn) {
+    if (!id) return;
+    if (btn) { btn.disabled = true; btn.textContent = '...'; }
     const lang = els.scanApiLangSelect?.value || 'en';
-    if (list.dataset.lang === lang) return;
-    const meta = await getSetMeta(lang);
-    if (!meta) return;
-    list.innerHTML = meta.map(s => `<option value="${esc(s.name)}">${esc(s.id.toUpperCase())}</option>`).join('');
-    list.dataset.lang = lang;
-  }
-  function closeScanner() {
-    stopCamera();
-    closeScanSettings();
-    closeScanDetail();
-    els.scannerDrawer.classList.add('hidden');
-    els.scannerDrawer.setAttribute('aria-hidden', 'true');
-    document.body.classList.remove('scanner-open');
-  }
-  function toggleScanner() {
-    if (els.scannerDrawer.classList.contains('hidden')) openScanner();
-    else closeScanner();
-  }
-
-  // START doubles as STOP once the camera runs, and the main button says what
-  // it will actually do (first tap starts the camera, second one captures).
-  function syncScannerButtons() {
-    const on = !!ui.scanStream;
-    if (els.scanStartBtn) els.scanStartBtn.textContent = on ? 'STOP' : 'START';
-    if (els.scanCaptureBtn) els.scanCaptureBtn.textContent = on ? 'CAPTURE' : 'START CAMERA';
-  }
-
-  async function startCamera() {
-    if (ui.scanStream) return;
     try {
-      els.scanStatusBadge.textContent = 'STARTING...';
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 2560, min: 1280 },
-          height: { ideal: 1920, min: 720 }
-        },
-        audio: false
+      let usedLang = lang;
+      let p = null;
+      try { p = await addPrintingById(id, lang, 'scan'); }
+      catch (err) {
+        if (lang !== 'en') { usedLang = 'en'; p = await addPrintingById(id, 'en', 'scan'); }
+        else throw err;
+      }
+      if (btn) btn.textContent = 'ADDED';
+      addScanLog({
+        status: 'good',
+        title: 'Added: ' + (p?.name || id),
+        text: `${p?.set?.name || ''} #${p?.localId || ''} (${usedLang.toUpperCase()}, ${id})`,
+        imgData: p?.image || '',
+        meta: { bestId: id },
       });
-      ui.scanStream = stream;
-      els.scanVideo.srcObject = stream;
-      await els.scanVideo.play();
-      // OCR lives or dies on capture resolution: ask for the best the camera offers.
-      try {
-        const track = stream.getVideoTracks()[0];
-        const caps = track.getCapabilities ? track.getCapabilities() : {};
-        const wantW = Math.min(4096, Number(caps.width?.max) || 2560);
-        const wantH = Math.min(3072, Number(caps.height?.max) || 1920);
-        await track.applyConstraints({ width: { ideal: wantW }, height: { ideal: wantH } });
-        await new Promise(r => setTimeout(r, 300));
-      } catch (_) { /* keep the stream we got */ }
-      const actualW = els.scanVideo.videoWidth || 0;
-      const actualH = els.scanVideo.videoHeight || 0;
-      els.scanStatusBadge.textContent = 'CAMERA READY';
-      els.scanCaptureBtn.disabled = false;
-      if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
-      syncScannerButtons();
-      const lowRes = actualW > 0 && actualW < 1000;
-      setScanStatus(`Camera ready (${actualW}x${actualH}). ` + (lowRes
-        ? 'LOW RESOLUTION - OCR will struggle. Use a full-resolution photo instead.'
-        : 'Set context, align card, then press CAPTURE.'));
+      scanSetStatus(`Added ${p?.name || id} to the collection.`);
+      refreshAfterChange();
     } catch (err) {
       console.error(err);
-      els.scanStatusBadge.textContent = 'CAMERA ERROR';
-      setScanStatus('Could not access camera: ' + (err.message || err) + '. You can still use manual entry.');
+      if (btn) { btn.textContent = 'ERR'; btn.disabled = false; }
+      addScanLog({ status: 'warn', title: 'Add failed', text: `Could not add ${id}: ${err.message || err}`, imgData: '' });
+      scanSetStatus(`Could not add ${id}: ${err.message || err}`);
     }
   }
 
-  function stopCamera() {
-    if (ui.scanStream) {
-      ui.scanStream.getTracks().forEach(t => t.stop());
-      ui.scanStream = null;
-    }
-    if (els.scanVideo) els.scanVideo.srcObject = null;
-    if (els.scanStatusBadge) els.scanStatusBadge.textContent = 'CAMERA OFF';
-    // Keep capture/OCR clickable so they can auto-start the camera and guide the user.
-    if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = false;
-    if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
-    syncScannerButtons();
-  }
-
-  function setScanStatus(msg) { els.scanStatus.textContent = msg || ''; }
-
-  // Map the on-screen overlay rectangle to video pixels. The preview is drawn
-  // with object-fit: cover, so it shows a centre crop of the video - applying
-  // the on-screen fractions directly to the raw frame (the old behaviour)
-  // crops a completely different area than the user aligns the card in.
-  function mapOverlayToVideo(vw, vh, Wv, Hv) {
-    const s = Math.max(Wv / vw, Hv / vh);
-    const ox = (vw * s - Wv) / 2;
-    const oy = (vh * s - Hv) / 2;
-    // Matches .scan-overlay-frame insets: 8% left/right, 6% top/bottom.
-    const left = 0.08 * Wv, right = 0.92 * Wv, top = 0.06 * Hv, bottom = 0.94 * Hv;
-    const sx = Math.max(0, Math.min(vw, (left + ox) / s));
-    const sy = Math.max(0, Math.min(vh, (top + oy) / s));
-    const ex = Math.max(0, Math.min(vw, (right + ox) / s));
-    const ey = Math.max(0, Math.min(vh, (bottom + oy) / s));
-    return { sx, sy, sw: Math.max(1, ex - sx), sh: Math.max(1, ey - sy) };
-  }
-
-  function captureFrame(modeOverride) {
-    const video = els.scanVideo;
-    if (!video || !video.videoWidth) return null;
-    const canvas = els.scanCanvas;
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-
-    const mode = modeOverride || (els.scanCropSelect ? els.scanCropSelect.value : 'frame');
-    let sx = 0, sy = 0, sw = vw, sh = vh;
-    if (mode !== 'full') {
-      const box = video.getBoundingClientRect();
-      const rect = mapOverlayToVideo(vw, vh, Math.max(1, box.width), Math.max(1, box.height));
-      sx = Math.round(rect.sx); sy = Math.round(rect.sy);
-      sw = Math.round(rect.sw); sh = Math.round(rect.sh);
-    }
-
-    // Scale up for OCR clarity. OCR on card numbers needs a large, sharp image.
-    // Target ~2200px on the long side, allow generous upscale for low-res cameras, but never downscale.
-    const longSide = Math.max(sw, sh);
-    const targetLong = 2200;
-    const minLong = 1600;
-    let scale = targetLong / Math.max(1, longSide);
-    if (longSide * scale < minLong) scale = minLong / Math.max(1, longSide);
-    scale = Math.max(1, Math.min(4, scale));
-    canvas.width = Math.round(sw * scale);
-    canvas.height = Math.round(sh * scale);
-    const ctx = canvas.getContext('2d');
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-
-    // Slight contrast/sharpness boost for OCR
+  // ---- scan feed ----------------------------------------------------------------
+  function getScanLog() {
     try {
-      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const d = img.data;
-      const contrast = 1.18;
-      const intercept = 128 * (1 - contrast);
-      for (let i = 0; i < d.length; i += 4) {
-        d[i] = Math.min(255, Math.max(0, d[i] * contrast + intercept));
-        d[i+1] = Math.min(255, Math.max(0, d[i+1] * contrast + intercept));
-        d[i+2] = Math.min(255, Math.max(0, d[i+2] * contrast + intercept));
-      }
-      ctx.putImageData(img, 0, 0);
-    } catch (_) { /* ignore */ }
+      const arr = JSON.parse(localStorage.getItem(SCAN_LOG_KEY) || '[]');
+      return Array.isArray(arr) ? arr : [];
+    } catch { return []; }
+  }
+  function saveScanLog(list) {
+    try { localStorage.setItem(SCAN_LOG_KEY, JSON.stringify(list)); } catch (_) { /* quota */ }
+  }
+  function clearScanLog() { saveScanLog([]); renderScanLog(); }
 
-    return canvas.toDataURL('image/jpeg', 0.96);
+  async function addScanLog({ status, title, text, imgData, meta }) {
+    const entry = { id: uid(), status: status || 'info', title: title || '', text: text || '', imgData: '', meta: meta || null, ts: now() };
+    const list = getScanLog();
+    list.unshift(entry);
+    while (list.length > 24) list.pop();
+    try { entry.imgData = await scanThumbnail(imgData || '', 220); } catch { entry.imgData = ''; }
+    saveScanLog(list);
+    renderScanLog();
+    return entry;
   }
 
-  // Crop a region (fractions of width/height) out of an already-captured image.
-  async function cropRegionFromDataUrl(dataUrl, rel) {
-    const img = await loadImage(dataUrl);
-    const iw = img.naturalWidth;
-    const ih = img.naturalHeight;
-    const sx = Math.round(iw * rel.left);
-    const sy = Math.round(ih * rel.top);
-    const sw = Math.max(1, Math.round(iw * (1 - rel.left - rel.right)));
-    const sh = Math.max(1, Math.round(ih * (1 - rel.top - rel.bottom)));
-    const c = document.createElement('canvas');
-    c.width = sw; c.height = sh;
-    c.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
-    return c.toDataURL('image/jpeg', 0.96);
-  }
-
-  // The name sits at the top of a Pokémon card and the set/number line at the
-  // bottom; OCRing those bands separately reads them far more reliably than
-  // the whole card in one pass.
-  const TITLE_BAND = { left: 0.02, top: 0.01, right: 0.02, bottom: 0.85 };
-  const NUMBER_BAND = { left: 0.02, top: 0.88, right: 0.02, bottom: 0.005 };
-
-  function extractCardHints(text) {
-    const raw = String(text || '');
-    const cleaned = raw.replace(/\r/g, '\n');
-    const lines = cleaned.split('\n').map(s => s.trim()).filter(Boolean);
-    const joined = lines.join(' ');
-
-    // Collect every "code number" candidate instead of trusting the first match.
-    // OCR happily reads ordinary card text ("HP 60", "Basic 20") as a set code,
-    // so candidates are ordered by reliability and checked against the real
-    // set list later (isKnownSetId) before any lookup happens.
-    const candidates = [];
-    const pushCandidate = (setToken, numToken) => {
-      const s = String(setToken || '').toLowerCase();
-      const n = String(numToken || '').trim();
-      if (!s || !n) return;
-      if (!/^[a-z]{1,8}\d{0,3}[a-z]{0,2}$/.test(s)) return;
-      if (candidates.some(c => c.setId === s && c.localId === n)) return;
-      candidates.push({ setId: s, localId: n });
-    };
-
-    // Most reliable: a set code right next to a collector number.
-    for (const m of joined.matchAll(/\b([a-zA-Z]{1,5}\d{0,3}[a-zA-Z]?)\s*[- ]\s*(\d{1,3})\s*\/\s*(\d{1,3})\b/g)) pushCandidate(m[1], m[2]);
-    // "58/102 SVI" - only when the code is on the same line as the number;
-    // across lines it just grabs the first word of the next line.
-    for (const line of lines) {
-      const m = line.match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\s*([A-Za-z]{1,5})\b/);
-      if (m) pushCandidate(m[3], m[1]);
+  function renderScanLog() {
+    if (!els.scanLogList) return;
+    const list = getScanLog();
+    if (!list.length) {
+      els.scanLogList.innerHTML = '<div class="empty-note small">No scans yet.</div>';
+      return;
     }
-    // Least reliable: any word followed by a number.
-    for (const m of joined.matchAll(/\b([a-zA-Z]{1,5}\d{0,3}[a-zA-Z]?)\s*[- ]\s*(\d{1,3})\b/g)) pushCandidate(m[1], m[2]);
-
-    const first = candidates[0] || null;
-    const setId = first ? first.setId : null;
-    let localId = first ? first.localId : null;
-
-    // Fallback: number-only like 002/165 (no set id) - keep as localId hint
-    let numberOnly = null;
-    if (!localId) {
-      const numOnly = joined.match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\b/);
-      if (numOnly) { localId = numOnly[1]; numberOnly = { localId: numOnly[1], total: numOnly[2] }; }
-    } else {
-      const numOnly = joined.match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\b/);
-      if (numOnly) numberOnly = { localId: numOnly[1], total: numOnly[2] };
-    }
-
-    // Try to find a name-like line (latin letters, reasonable length)
-    const banned = /^(hp|stage|basic|evolves|trainer|energy|supporter|item|stadium|ability|attack|weakness|resistance|retreat|illus|illustrator|promo|pokemon|pok.mon|tm|ex|gx|vmax|vstar)$/i;
-    let nameGuess = null;
-    lines.forEach((line, index) => {
-      let clean = line.replace(/[^A-Za-z0-9' .\-]/g, ' ').replace(/\s+/g, ' ').trim();
-      clean = clean.replace(/\bhp\s*\d+\b/ig, '').replace(/\b\d+\s*hp\b/ig, '').replace(/\s+/g, ' ').trim();
-      if (!clean) return;
-      if (/\d{2,}\s*\/\s*\d+/.test(clean)) return; // set number line
-      if (/^[^A-Za-z]*$/.test(clean)) return;
-      if (/^(basic|stage\s*\d?|evolves\s+from)\b/i.test(clean)) return;
-      const words = clean.split(' ').filter(Boolean);
-      const letters = clean.replace(/[^A-Za-z]/g, '');
-      if (letters.length < 3 || letters.length > 24) return;
-      if (words.length > 4) return;
-      if (banned.test(clean)) return;
-      // Prefer a line that looks like a name (starts uppercase, few digits) and
-      // appears early: the card name sits at the top of a Pokémon card.
-      const digitPenalty = /\d/.test(clean) ? 2 : 0;
-      const positionBonus = Math.max(0, 3 - index * 0.5);
-      const score = ( /^[A-Z]/.test(clean) ? 2 : 0 ) + (words.length <= 2 ? 2 : 0) + Math.min(letters.length, 12) / 12 + positionBonus - digitPenalty;
-      if (!nameGuess || score > (nameGuess._score || 0)) nameGuess = { text: clean, _score: score };
+    els.scanLogList.innerHTML = list.map(e => {
+      const status = e.status || 'info';
+      const label = status === 'good' ? 'OK' : status === 'warn' ? 'ERR' : 'INFO';
+      const title = esc(e.title || 'Scan');
+      return `
+        <button type="button" class="scan-feed-item is-${status}" data-scan-id="${esc(e.id)}" title="${title}">
+          ${e.imgData ? `<img src="${e.imgData}" alt="${title}" loading="lazy" />` : `<div class="scan-feed-error"><div class="scan-feed-error-icon">${status === 'warn' ? '!' : status === 'good' ? '✓' : 'i'}</div><div class="scan-feed-error-label">${label}</div></div>`}
+          <span class="scan-feed-badge">${label}</span>
+        </button>`;
+    }).join('');
+    $$('[data-scan-id]', els.scanLogList).forEach(btn => {
+      btn.addEventListener('click', () => {
+        const entry = list.find(x => x.id === btn.getAttribute('data-scan-id'));
+        if (entry) openScanDetail(entry);
+      });
     });
-
-    return { raw, lines, setId, localId, candidates, numberOnly, nameGuess: nameGuess ? nameGuess.text : '' };
   }
 
-  function showOcrText(text) {
-    const el = document.getElementById('scanOcrText');
-    if (el) el.textContent = text && String(text).trim() ? String(text) : '(none)';
+  // ---- scan detail modal ----------------------------------------------------------
+  function openScanDetail(entry) {
+    if (!els.scanDetailModal || !els.scanDetailBody) return;
+    const e = entry || {};
+    const meta = e.meta || {};
+    const statusLabel = e.status === 'good' ? 'SUCCESS' : e.status === 'warn' ? 'ERROR / NEEDS REVIEW' : 'INFO';
+    const lines = [
+      `Status: ${statusLabel}`,
+      e.title ? `Title: ${e.title}` : '',
+      e.text ? `Details: ${e.text}` : '',
+      e.ts ? `Time: ${new Date(e.ts).toLocaleString()}` : '',
+    ].filter(Boolean).join('\n');
+    els.scanDetailBody.innerHTML = `
+      <div class="scan-detail-layout">
+        ${e.imgData ? `<img class="scan-detail-shot" src="${e.imgData}" alt="Captured card" />` : `<div class="scan-detail-shot scan-detail-empty">!</div>`}
+        <div>
+          <div class="scan-detail-title">${esc(e.title || 'Scan')}</div>
+          <div class="scan-detail-meta">${esc(lines)}</div>
+          <div class="scan-detail-actions">
+            ${meta.bestId ? `<button class="pd-btn pd-btn-small pd-btn-primary" id="scanDetailAddBest" data-id="${esc(meta.bestId)}">ADD BEST MATCH</button>` : ''}
+          </div>
+        </div>
+      </div>`;
+    const addBtn = document.getElementById('scanDetailAddBest');
+    if (addBtn) addBtn.addEventListener('click', () => scanAddMatch(addBtn.getAttribute('data-id'), addBtn));
+    els.scanDetailModal.classList.remove('hidden');
+    els.scanDetailModal.setAttribute('aria-hidden', 'false');
   }
-
-  async function makeThumbnail(dataUrl, maxW = 160, quality = 0.72) {
-    if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image')) return dataUrl || '';
-    try {
-      const img = await loadImage(dataUrl);
-      const scale = Math.min(1, maxW / Math.max(img.naturalWidth || maxW, 1));
-      const w = Math.max(1, Math.round((img.naturalWidth || maxW) * scale));
-      const h = Math.max(1, Math.round((img.naturalHeight || maxW) * scale));
-      const c = document.createElement('canvas');
-      c.width = w; c.height = h;
-      const ctx = c.getContext('2d');
-      ctx.drawImage(img, 0, 0, w, h);
-      return c.toDataURL('image/jpeg', quality);
-    } catch {
-      return dataUrl;
-    }
-  }
-
-  function pulseSetContext() {
-    const input = els.scanSetContext;
-    if (!input) return;
-    input.focus({ preventScroll: false });
-    input.style.outline = '2px solid #e05a4a';
-    input.style.boxShadow = '0 0 0 3px rgba(224,90,74,0.2)';
-    setTimeout(() => { input.style.outline = ''; input.style.boxShadow = ''; }, 1200);
+  function closeScanDetail() {
+    if (!els.scanDetailModal) return;
+    els.scanDetailModal.classList.add('hidden');
+    els.scanDetailModal.setAttribute('aria-hidden', 'true');
   }
 
   function openScanSettings() {
     if (!els.scanSettingsModal) return;
     els.scanSettingsModal.classList.remove('hidden');
     els.scanSettingsModal.setAttribute('aria-hidden', 'false');
+    refreshScanIndexStatus();
   }
   function closeScanSettings() {
     if (!els.scanSettingsModal) return;
@@ -2973,6 +3497,307 @@
     els.scanSettingsModal.setAttribute('aria-hidden', 'true');
   }
 
+  async function refreshScanIndexStatus() {
+    if (!els.scanIndexStatus) return;
+    if (scanState.index) {
+      els.scanIndexStatus.textContent = `Art index ready: ${scanState.index.count.toLocaleString()} cards, ${scanState.index.dim}-dim DINOv2 embeddings.`;
+      return;
+    }
+    els.scanIndexStatus.textContent = 'Art index not loaded yet. Open the scanner to load it.';
+  }
+
+  // ---- camera -------------------------------------------------------------------
+  function isMobileLayout() { return window.matchMedia('(max-width: 700px)').matches; }
+
+  function scanSyncButtons() {
+    const on = !!scanState.stream;
+    if (els.scanStartBtn) els.scanStartBtn.textContent = on ? 'STOP' : 'START';
+    if (els.scanCaptureBtn) els.scanCaptureBtn.textContent = on ? 'SCAN CARD' : 'START + SCAN';
+    if (els.scanAutoBtn) {
+      els.scanAutoBtn.textContent = `AUTO: ${scanState.auto ? 'ON' : 'OFF'}`;
+      els.scanAutoBtn.setAttribute('aria-pressed', String(scanState.auto));
+      els.scanAutoBtn.classList.toggle('is-on', scanState.auto);
+    }
+  }
+
+  async function startCamera() {
+    if (scanState.stream) return true;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      scanSetStatus('This browser has no camera API. Use USE A PHOTO or type the card instead.');
+      return false;
+    }
+    try {
+      els.scanStatusBadge.textContent = 'STARTING...';
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
+        audio: false,
+      });
+      scanState.stream = stream;
+      els.scanVideo.srcObject = stream;
+      await els.scanVideo.play();
+      try {
+        const track = stream.getVideoTracks()[0];
+        const caps = track.getCapabilities ? track.getCapabilities() : {};
+        if (caps.width?.max) {
+          await track.applyConstraints({ width: { ideal: Math.min(4096, caps.width.max) }, height: { ideal: Math.min(3072, caps.height.max) } });
+        }
+      } catch (_) { /* keep what we got */ }
+      els.scanStatusBadge.textContent = 'CAMERA READY';
+      scanSyncButtons();
+      scanSetStatus('Align the card inside the frame, then press SCAN CARD (or turn AUTO on).');
+      return true;
+    } catch (err) {
+      console.error(err);
+      els.scanStatusBadge.textContent = 'CAMERA ERROR';
+      scanSetStatus('Could not start the camera: ' + (err.message || err) + '. Use USE A PHOTO or type the card instead.');
+      return false;
+    }
+  }
+
+  function stopCamera() {
+    if (scanState.stream) {
+      scanState.stream.getTracks().forEach(t => t.stop());
+      scanState.stream = null;
+    }
+    if (els.scanVideo) els.scanVideo.srcObject = null;
+    if (els.scanStatusBadge) els.scanStatusBadge.textContent = 'CAMERA OFF';
+    scanSyncButtons();
+  }
+
+  // Map the alignment frame to video pixels through the object-fit: cover
+  // transform. Uses the real DOM rects, not hardcoded fractions.
+  function guideRectInVideo(video) {
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (!vw || !vh || !els.scanOverlayFrame) return { sx: 0, sy: 0, sw: vw, sh: vh };
+    const vr = video.getBoundingClientRect();
+    const gr = els.scanOverlayFrame.getBoundingClientRect();
+    if (!vr.width || !vr.height || !gr.width || !gr.height) return { sx: 0, sy: 0, sw: vw, sh: vh };
+    const scale = Math.max(vr.width / vw, vr.height / vh);
+    const offX = (vr.width - vw * scale) / 2;
+    const offY = (vr.height - vh * scale) / 2;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const sx = clamp((gr.left - vr.left - offX) / scale, 0, vw - 1);
+    const sy = clamp((gr.top - vr.top - offY) / scale, 0, vh - 1);
+    const ex = clamp((gr.right - vr.left - offX) / scale, sx + 1, vw);
+    const ey = clamp((gr.bottom - vr.top - offY) / scale, sy + 1, vh);
+    return { sx, sy, sw: ex - sx, sh: ey - sy };
+  }
+
+  function captureFromVideo() {
+    const video = els.scanVideo;
+    if (!video || !video.videoWidth) return null;
+    const r = guideRectInVideo(video);
+    const scale = Math.min(3, Math.max(1, 900 / Math.max(1, Math.min(r.sw, r.sh))));
+    const c = makeCanvas(r.sw * scale, r.sh * scale);
+    const ctx = canvasCtx(c);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, c.width, c.height);
+    return c;
+  }
+
+  // ---- one scan -------------------------------------------------------------------
+  async function scanRunOnCanvas(sourceCanvas, originLabel) {
+    if (scanState.busy) return;
+    scanState.busy = true;
+    if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = true;
+    try {
+      const tightened = cardCanvasFrom(sourceCanvas);
+      const cardCanvas = deskewCanvas(tightened.canvas);
+      const quality = analyzeCapture(cardCanvas);
+      if (!quality.ok) {
+        renderScanReport({ quality });
+        renderScanMatches({ ok: false, kind: 'quality', message: 'The picture is unusable: ' + quality.reasons.join('; ') + '.', ranked: [] });
+        scanSetStatus('Scan rejected: ' + quality.reasons.join('; ') + '.', 'bad');
+        await addScanLog({ status: 'warn', title: 'Unusable picture', text: quality.reasons.join('; '), imgData: canvasToDataUrl(cardCanvas, 0.8) });
+        return;
+      }
+      scanSetStatus('Reading the card... (name → art → text → number)', '');
+      els.scanMatches.innerHTML = '<div class="empty-note small">Working...</div>';
+      const result = await scanIdentify(cardCanvas);
+      scanState.lastResult = result;
+      renderScanReport(result.report);
+      renderScanMatches(result);
+      const thumb = canvasToDataUrl(cardCanvas, 0.8);
+      if (result.ok) {
+        const best = result.best;
+        const twins = result.ranked.filter(c => norm(c.card.name) === norm(best.card.name) && c.art >= best.art - 0.02).length;
+        const status = twins > 1
+          ? `Same artwork in ${twins} printings (${best.card.name}). Check the set symbol/number and pick the right one below.`
+          : `Best match: ${best.card.name} - ${best.card.setName} #${best.card.localId} (${Math.round(best.total * 100)}%). Confirm it below.`;
+        scanSetStatus(status, 'good');
+        await addScanLog({
+          status: 'good',
+          title: `Match: ${best.card.name}`,
+          text: `${best.card.setName} #${best.card.localId} (${best.card.id}) - ${scanEvidenceLine(best)}`,
+          imgData: thumb,
+          meta: { bestId: best.card.id, origin: originLabel || 'camera' },
+        });
+      } else {
+        scanSetStatus(result.message || 'No match.', 'bad');
+        await addScanLog({
+          status: 'warn',
+          title: 'No confident match',
+          text: result.message || '',
+          imgData: thumb,
+          meta: { origin: originLabel || 'camera' },
+        });
+      }
+    } catch (err) {
+      console.error(err);
+      scanSetStatus('Scan failed: ' + (err.message || err), 'bad');
+      renderScanMatches({ ok: false, message: 'Scan failed: ' + (err.message || err), ranked: [] });
+    } finally {
+      scanState.busy = false;
+      if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = false;
+    }
+  }
+
+  async function scanCaptureOnce() {
+    if (!scanState.stream) {
+      const started = await startCamera();
+      if (!started) return;
+      scanSetStatus('Camera started. Align the card and press SCAN CARD again.');
+      return;
+    }
+    const canvas = captureFromVideo();
+    if (!canvas) { scanSetStatus('Camera frame was not ready. Try again.'); return; }
+    await scanRunOnCanvas(canvas, 'camera');
+  }
+
+  // ---- autoscan ---------------------------------------------------------------------
+  function frameSignature() {
+    const video = els.scanVideo;
+    if (!video || !video.videoWidth) return null;
+    const c = makeCanvas(24, 32);
+    canvasCtx(c).drawImage(video, 0, 0, 24, 32);
+    const d = canvasCtx(c).getImageData(0, 0, 24, 32).data;
+    const sig = new Float32Array(24 * 32);
+    for (let i = 0; i < 24 * 32; i++) sig[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+    return sig;
+  }
+
+  function sigDistance(a, b) {
+    if (!a || !b || a.length !== b.length) return Infinity;
+    let s = 0;
+    for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
+    return s / a.length;
+  }
+
+  function scanAutoTick() {
+    if (!scanState.auto || scanState.busy || !scanState.stream) return;
+    const sig = frameSignature();
+    if (!sig) return;
+    if (!scanState.autoSig) { scanState.autoSig = sig; scanState.autoStableSince = now(); return; }
+    const dist = sigDistance(sig, scanState.autoSig);
+    scanState.autoSig = sig;
+    if (dist > 8) {
+      // Scene changed: reset stability and release the hold.
+      scanState.autoStableSince = now();
+      scanState.autoHold = false;
+      return;
+    }
+    if (scanState.autoHold) return;
+    if (now() - scanState.autoStableSince > 700) {
+      scanState.autoHold = true;
+      scanCaptureOnce();
+    }
+  }
+
+  function setAutoScan(on) {
+    scanState.auto = !!on;
+    scanState.autoSig = null;
+    scanState.autoStableSince = now();
+    scanState.autoHold = false;
+    if (scanState.autoTimer) { clearInterval(scanState.autoTimer); scanState.autoTimer = null; }
+    if (scanState.auto) {
+      scanState.autoTimer = setInterval(scanAutoTick, 400);
+      scanSetStatus('AUTO is on: hold a card steady in the frame. Each new card is scanned once.');
+    } else {
+      scanSetStatus('AUTO is off. Press SCAN CARD for each card.');
+    }
+    scanSyncButtons();
+  }
+
+  // ---- manual entry --------------------------------------------------------------------
+  async function runScanManual() {
+    const raw = String(els.scanManualInput?.value || '').trim();
+    if (!raw) { scanSetStatus('Type a card name or a set-number first (e.g. sv2a-001).'); return; }
+    const lang = els.scanApiLangSelect?.value || 'en';
+    const setNum = raw.match(/^([a-zA-Z0-9]+)[-\s]+(\d+[a-zA-Z]?)$/);
+    if (setNum) {
+      const setId = setNum[1].toLowerCase();
+      const localId = setNum[2];
+      scanSetStatus(`Looking up ${setId}-${localId}...`);
+      for (const id of cardIdVariants(setId, localId)) {
+        for (const l of langFallbackOrder(lang)) {
+          try {
+            const detail = await getCardDetail(id, l);
+            const card = normalizeCard(detail, l);
+            renderScanMatches({ ok: true, ranked: [{ card, total: 1, name: 0, art: 0, text: 0, number: 1, reasons: ['typed number'] }], best: { card, total: 1 } });
+            renderScanReport({ number: { accepted: true, resolved: [{ setId, localId }], raw: raw } });
+            scanSetStatus(`Found ${card.name} (${card.set?.name || setId} #${card.localId}). Confirm below.`);
+            if (els.scanManualInput) els.scanManualInput.value = '';
+            return;
+          } catch (_) { /* try next */ }
+        }
+      }
+      scanSetStatus(`Nothing found for ${setId}-${localId} in any language TCGdex has. Check the set id and number.`, 'bad');
+      return;
+    }
+    scanSetStatus(`Searching the database for "${raw}"...`);
+    try {
+      const results = await searchCardsByName(raw, lang);
+      const list = Array.isArray(results) ? results : [];
+      if (!list.length) { scanSetStatus(`No card in TCGdex is named like "${raw}".`, 'bad'); return; }
+      const details = [];
+      for (const r of list.slice(0, 8)) {
+        try { details.push(normalizeCard(await getCardDetail(r.id, lang), lang)); } catch (_) { /* skip */ }
+      }
+      const ranked = details.map(card => ({ card, total: 0.5, name: 1, art: 0, text: 0, number: 0, reasons: ['typed name'] }));
+      renderScanMatches({ ok: true, ranked, best: ranked[0] });
+      renderScanReport({ name: { raw, accepted: true, best: { name: list[0].name, score: 1 } } });
+      scanSetStatus(`${list.length} cards named like "${raw}". Confirm the right one.`);
+    } catch (err) {
+      scanSetStatus('Name search failed: ' + (err.message || err), 'bad');
+    }
+  }
+
+  function openScanner() {
+    els.scannerDrawer.classList.remove('hidden');
+    els.scannerDrawer.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('scanner-open');
+    if (isMobileLayout()) els.scannerDrawer.scrollTop = 0;
+    else els.scannerDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    // Warm the art index in the background; it is needed for every scan.
+    scanLoadIndex().then(() => {
+      if (els.scanIndexStatus) refreshScanIndexStatus();
+      scanSetStatus('Art index ready. Frame a card and press SCAN CARD.');
+      // Warm the embedder too so the first scan is not stuck loading 24 MB.
+      scanEnsureModel().catch(() => {});
+    }).catch(err => {
+      console.error(err);
+      scanSetStatus('Art index failed to load: ' + (err.message || err), 'bad');
+    });
+  }
+
+  function closeScanner() {
+    setAutoScan(false);
+    stopCamera();
+    closeScanSettings();
+    closeScanDetail();
+    els.scannerDrawer.classList.add('hidden');
+    els.scannerDrawer.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('scanner-open');
+  }
+
+  function toggleScanner() {
+    if (els.scannerDrawer.classList.contains('hidden')) openScanner();
+    else closeScanner();
+  }
+
+  // ---- collection detail modal (kept with the UI it belongs to) ---------------------
   function openDetailModal() {
     if (!els.detailModal) return;
     els.detailModal.classList.remove('hidden');
@@ -2986,742 +3811,82 @@
     document.body.style.overflow = '';
   }
 
-  function openScanDetail(entry) {
-    if (!els.scanDetailModal || !els.scanDetailBody) return;
-    const e = entry || {};
-    const img = e.imgData ? `<img class="scan-detail-shot" src="${e.imgData}" alt="Captured card" />` : `<div class="scan-detail-shot" style="display:flex;align-items:center;justify-content:center;color:#8a2020;font-family:'Press Start 2P',monospace;font-size:24px;">!</div>`;
-    const statusLabel = e.status === 'good' ? 'SUCCESS' : e.status === 'warn' ? 'ERROR / NEEDS REVIEW' : 'INFO';
-    const metaLines = [
-      `Status: ${statusLabel}`,
-      e.title ? `Title: ${e.title}` : '',
-      e.text ? `Details: ${e.text}` : '',
-      e.ts ? `Time: ${new Date(e.ts).toLocaleString()}` : ''
-    ].filter(Boolean).join('\n');
-    els.scanDetailBody.innerHTML = `
-      <div class="scan-detail-layout">
-        ${img}
-        <div>
-          <div class="scan-detail-title">${esc(e.title || 'Scan')}</div>
-          <div class="scan-detail-meta">${esc(metaLines)}</div>
-          <div class="scan-detail-actions">
-            ${e.meta && e.meta.bestId ? `<button class="pd-btn pd-btn-small pd-btn-primary" id="scanDetailAddBest" data-id="${esc(e.meta.bestId)}" data-lang="${esc(els.scanApiLangSelect?.value || 'en')}">ADD BEST MATCH</button>` : ''}
-            ${e.status === 'warn' ? `<button class="pd-btn pd-btn-small" id="scanDetailOpenSettings" type="button">OPEN SETTINGS</button>` : ''}
-          </div>
-        </div>
-      </div>`;
-    const addBtn = document.getElementById('scanDetailAddBest');
-    if (addBtn) addBtn.addEventListener('click', async () => {
-      const id = addBtn.getAttribute('data-id');
-      const lang = addBtn.getAttribute('data-lang') || 'en';
-      addBtn.disabled = true; addBtn.textContent = '...';
-      try { await addPrintingById(id, lang, 'visual-match'); addBtn.textContent = 'ADDED'; refreshAfterChange(); }
-      catch (err) { console.error(err); addBtn.textContent = 'ERR'; addBtn.disabled = false; }
-    });
-    const openSettingsBtn = document.getElementById('scanDetailOpenSettings');
-    if (openSettingsBtn) openSettingsBtn.addEventListener('click', () => { closeScanDetail(); openScanSettings(); });
-    els.scanDetailModal.classList.remove('hidden');
-    els.scanDetailModal.setAttribute('aria-hidden', 'false');
-  }
-  function closeScanDetail() {
-    if (!els.scanDetailModal) return;
-    els.scanDetailModal.classList.add('hidden');
-    els.scanDetailModal.setAttribute('aria-hidden', 'true');
-  }
-
-  // One worker per language, reused across passes and scans. Creating a worker
-  // per pass (the old Tesseract.recognize shortcut) re-loads the language data
-  // every time - slow, and much more likely to fail on a phone.
-  let ocrWorker = null;
-  let ocrWorkerLang = '';
-  async function getOcrWorker(lang) {
-    const l = String(lang || 'eng');
-    if (ocrWorker && ocrWorkerLang === l) return ocrWorker;
-    if (ocrWorker) { try { await ocrWorker.terminate(); } catch (_) { /* ignore */ } ocrWorker = null; }
-    ocrWorker = await Tesseract.createWorker(l, 1, {
-      logger: m => { if (m.status) setScanStatus(`OCR (${l}): ${m.status} ${m.progress ? Math.round(m.progress*100)+'%' : ''}`); }
-    });
-    ocrWorkerLang = l;
-    return ocrWorker;
-  }
-
-  async function recognizeText(imgData, lang, opts = {}) {
-    if (!window.Tesseract) throw new Error('Tesseract not loaded.');
-    const worker = await getOcrWorker(lang);
-    try {
-      await worker.setParameters({
-        // PSM 7 = single line (title band); PSM 6 = uniform block (the number
-        // band is several stacked lines); PSM 3 = auto layout (full card).
-        tessedit_pageseg_mode: opts.singleLine ? '7' : (opts.block ? '6' : '3'),
-        preserve_interword_spaces: '1',
-      });
-    } catch (_) { /* parameters unsupported - keep defaults */ }
-    const result = await worker.recognize(imgData);
-    const data = result?.data;
-    // Drop low-confidence lines: they are mostly glare/background noise that the
-    // set/name heuristics would otherwise treat as text.
-    const lines = Array.isArray(data?.lines) ? data.lines : [];
-    const good = lines.filter(l => (Number(l.confidence) || 0) >= 55);
-    const kept = good.length ? good : lines;
-    if (kept.length) return kept.map(l => String(l.text || '').trim()).filter(Boolean).join('\n');
-    return data?.text || '';
-  }
-
-  async function runVisualMatchCapture() {
-    if (ui.scanBusy) return;
-    if (!ui.scanStream) {
-      setScanStatus('Starting camera...');
-      await startCamera();
-      if (ui.scanStream) setScanStatus('Camera ready. Align the card, then press CAPTURE again.');
-      return;
-    }
-    const contextRaw = String(els.scanSetContext?.value || '').trim();
-    const dbLangForContext = els.scanApiLangSelect?.value || 'en';
-    const contextSet = contextRaw ? await resolveSetToken(contextRaw, dbLangForContext) : '';
-    const imgData = captureFrame((els.scanCropSelect ? els.scanCropSelect.value : 'frame'));
-    if (!imgData) {
-      setScanStatus('Camera not ready yet. Tap START and try again.');
-      addScanLog({ status: 'warn', title: 'Camera not ready', text: 'The camera frame was not available yet.', imgData: '' });
-      return;
-    }
-    // Mixed-bulk friendly fallback: no set context => try OCR number/set lookup (confirm before add).
-    if (!contextSet) {
-      if (contextRaw) {
-        addScanLog({ status: 'info', title: 'Unknown set context: ' + contextRaw, text: 'That is not a set name or ID TCGdex knows. Scanning by OCR instead (number + name).', imgData });
-      }
-      setScanStatus('No set context set. Trying to read the card number/set from the photo (confirm before adding)...');
-      if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'No set context: using OCR to read number/set. For best results, pick a set in Set Context.';
-      await runScanCapture(imgData);
-      return;
-    }
-    ui.scanBusy = true;
-    els.scanCaptureBtn.disabled = true;
-    if (els.scanOcrBtn) els.scanOcrBtn.disabled = true;
-    const dbLang = els.scanApiLangSelect.value || 'en';
-    setScanStatus('Matching card visually against ' + contextSet + '...');
-    if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'Loading/indexing set and comparing capture...';
-    try {
-      const ranked = await matchCaptureToSetContext(imgData, contextSet, dbLang);
-      const best = ranked && ranked[0];
-      if (best) {
-        addScanLog({
-          status: 'info',
-          title: 'Visual match: ' + best.name,
-          text: `Top match from ${contextSet.toUpperCase()}: ${best.name} (#${best.localId}, ${best.id}, dist ${best.dist}). Pick the correct card in Matches.`,
-          imgData,
-          meta: { type: 'visual-match', setId: contextSet, bestId: best.id, bestName: best.name }
-        });
-        setScanStatus('Visual match complete. Confirm the correct card in Matches (no auto-add).');
-      } else {
-        addScanLog({ status: 'warn', title: 'No visual matches', text: `No matches returned for ${contextSet}. Check the set ID and photo framing.`, imgData });
-        setScanStatus('No visual matches found. Check the set context and try again.');
-      }
-    } catch (err) {
-      console.error(err);
-      setScanStatus('Visual match failed: ' + (err.message || err));
-      if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'Match failed: ' + (err.message || err);
-      addScanLog({ status: 'warn', title: 'Visual match failed', text: String(err.message || err), imgData });
-    } finally {
-      ui.scanBusy = false;
-      els.scanCaptureBtn.disabled = false;
-      if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
-    }
-  }
-
-  async function runScanCapture(existingImgData) {
-    if (typeof existingImgData !== 'string') existingImgData = null;
-    if (ui.scanBusy) return;
-    if (!ui.scanStream && !existingImgData) {
-      setScanStatus('Starting camera...');
-      await startCamera();
-      if (ui.scanStream) setScanStatus('Camera ready. Align the card, then press OCR again.');
-      return;
-    }
-    const cropMode = (els.scanCropSelect ? els.scanCropSelect.value : 'frame');
-    const imgData = existingImgData || captureFrame(cropMode);
-    if (!imgData) { setScanStatus('Camera not ready.'); addScanLog({ status:'warn', title:'Camera not ready', text:'No frame captured.', imgData:'' }); return; }
-    ui.scanBusy = true;
-    els.scanCaptureBtn.disabled = true;
-    if (els.scanOcrBtn) els.scanOcrBtn.disabled = true;
-    const ocrLang = els.scanLangSelect.value || 'eng';
-    const dbLang = els.scanApiLangSelect.value || 'en';
-    setScanStatus('Reading card number/set from photo (OCR)...');
-    let text = '';
-    try {
-      text = await recognizeText(imgData, ocrLang);
-      let hints = extractCardHints(text);
-
-      // If no set+number found and we used a non-latin OCR, try an english pass for the numbers
-      if (!hints.setId && !hints.localId && !/eng/.test(ocrLang)) {
-        setScanStatus('Trying English OCR pass for set/number...');
-        try {
-          const text2 = await recognizeText(imgData, 'eng');
-          const hints2 = extractCardHints(text2);
-          if (hints2.setId && hints2.localId) {
-            hints = { ...hints, setId: hints2.setId, localId: hints2.localId, numberOnly: hints2.numberOnly || hints.numberOnly };
-            text = text + '\n--- eng pass ---\n' + text2;
-          } else if (hints2.localId && !hints.localId) {
-            hints = { ...hints, localId: hints2.localId, numberOnly: hints2.numberOnly || hints.numberOnly };
-            text = text + '\n--- eng pass ---\n' + text2;
-          } else if (!hints.nameGuess && hints2.nameGuess) {
-            hints.nameGuess = hints2.nameGuess;
-            text = text + '\n--- eng pass ---\n' + text2;
-          }
-        } catch (e) { console.warn('eng fallback OCR failed', e); }
-      }
-
-      // Second pass on the number band: the set/number line is tiny and is the
-      // first thing OCR loses. Only run when the full pass did not produce a
-      // plausible set+number.
-      const bestSet = hints.candidates?.[0]?.setId;
-      const plausibleSet = bestSet ? await isKnownSetId(bestSet, dbLang) !== false : false;
-      if ((!plausibleSet || !hints.localId) && cropMode !== 'full') {
-        setScanStatus('Reading the number band...');
-        try {
-          const numberImg = await cropRegionFromDataUrl(imgData, NUMBER_BAND);
-          const numberText = await recognizeText(numberImg, ocrLang, { block: true });
-          const numberHints = extractCardHints(numberText);
-          if (numberHints.setId || numberHints.localId) {
-            hints = {
-              ...hints,
-              setId: numberHints.setId || hints.setId,
-              localId: numberHints.localId || hints.localId,
-              candidates: [...(numberHints.candidates || []), ...(hints.candidates || [])],
-              numberOnly: numberHints.numberOnly || hints.numberOnly,
-            };
-            text = text + '\n--- number band ---\n' + numberText;
-          }
-        } catch (e) { console.warn('number band OCR failed', e); }
-      }
-
-      // Title band: a second read of the name area. It only replaces the full
-      // pass name when the full pass produced something unusable (digits, too
-      // short) - either pass can win on any given card.
-      try {
-        const titleImg = await cropRegionFromDataUrl(imgData, TITLE_BAND);
-        const titleText = await recognizeText(titleImg, ocrLang, { singleLine: true });
-        const titleHints = extractCardHints(titleText);
-        const usableName = (n) => !!n && n.length >= 3 && !/\d/.test(n) && /^[A-Za-z][A-Za-z' .-]+$/.test(n);
-        if (!usableName(hints.nameGuess) && usableName(titleHints.nameGuess)) hints.nameGuess = titleHints.nameGuess;
-        text = text + '\n--- title band ---\n' + titleText;
-      } catch (e) { console.warn('title band OCR failed', e); }
-
-      // If still nothing useful and we cropped, retry once with full frame
-      if (!hints.setId && !hints.localId && !hints.nameGuess && cropMode !== 'full') {
-        setScanStatus('Retrying with full frame...');
-        const imgData2 = captureFrame('full');
-        if (imgData2) {
-          const text3 = await recognizeText(imgData2, ocrLang);
-          const hints3 = extractCardHints(text3);
-          if (hints3.setId || hints3.localId || hints3.nameGuess) {
-            text = text + '\n--- full frame ---\n' + text3;
-            hints = { ...hints, ...hints3, numberOnly: hints.numberOnly || hints3.numberOnly };
-          } else {
-            text = text + '\n--- full frame ---\n' + text3;
-          }
-        }
-      }
-
-      showOcrText(text);
-      await handleScanResult({ imgData, text, hints, dbLang, ocrLang });
-    } catch (err) {
-      console.error(err);
-      setScanStatus('OCR failed: ' + (err.message || err));
-      addScanLog({ status: 'warn', title: 'OCR failed', text: String(err.message || err) + (text ? ' | OCR read: ' + text.slice(0, 160) : ''), imgData });
-    } finally {
-      ui.scanBusy = false;
-      els.scanCaptureBtn.disabled = false;
-      if (els.scanOcrBtn) els.scanOcrBtn.disabled = false;
-    }
-  }
-
-  function normalizeCardId(setId, localId) {
-    const s = String(setId || '').trim().toLowerCase();
-    let n = String(localId || '').trim();
-    // keep leading zeros as-is but also generate variants
-    return { setId: s, localId: n };
-  }
-
-  function cardIdVariants(setId, localId) {
-    const s = String(setId || '').trim().toLowerCase();
-    const raw = String(localId || '').trim();
-    const variants = new Set();
-    if (!s || !raw) return [];
-    variants.add(`${s}-${raw}`);
-    // numeric padding variants
-    const numMatch = raw.match(/^(\d+)([a-zA-Z]*)$/);
-    if (numMatch) {
-      const num = numMatch[1];
-      const suffix = numMatch[2] || '';
-      variants.add(`${s}-${String(Number(num))}${suffix}`); // no padding
-      variants.add(`${s}-${String(Number(num)).padStart(3, '0')}${suffix}`);
-      variants.add(`${s}-${String(Number(num)).padStart(2, '0')}${suffix}`);
-      variants.add(`${s}-${num}${suffix}`); // original
-    }
-    return [...variants];
-  }
-
-  function langFallbackOrder(preferredLang) {
-    const pref = String(preferredLang || 'en').toLowerCase();
-    // Korean releases match Japanese releases more closely than English.
-    const base = pref === 'ko'
-      ? ['ko', 'ja', 'en', 'zh-tw']
-      : pref === 'ja'
-        ? ['ja', 'ko', 'en', 'zh-tw']
-        : pref === 'zh-tw'
-          ? ['zh-tw', 'ja', 'ko', 'en']
-          : ['en', 'ja', 'ko', 'zh-tw'];
-    return base.filter((v, i, a) => v && a.indexOf(v) === i);
-  }
-
-  async function lookupCardAcrossLangs(setId, localId, preferredLang) {
-    const ids = cardIdVariants(setId, localId);
-    const langs = langFallbackOrder(preferredLang);
-    let lastErr = null;
-    for (const id of ids) {
-      for (const lang of langs) {
-        try {
-          const detail = await getCardDetail(id, lang);
-          return { detail, id, lang };
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-    }
-    throw lastErr || new Error('Card not found');
-  }
-
-  async function resolveCardIdAcrossLangs(setId, localId, preferredLang, source = 'scan') {
-    const { detail, id, lang } = await lookupCardAcrossLangs(setId, localId, preferredLang);
-    const p = ensurePrintingFromDetail(detail, source, { markOwned: true, lang });
-    return { printing: p, id, lang };
-  }
-
-  function renderCandidateCard(card, lang, sourceLabel) {
-    const inColl = !!(store.printings[card.id] && isOwnedPrinting(store.printings[card.id]));
-    const img = cardImage(card);
-    return `
-      <div class="scan-match-card is-best">
-        ${img ? `<img class="scan-match-img" src="${esc(img)}" alt="${esc(card.name)}" loading="lazy" />` : ''}
-        <div class="scan-match-name">${esc(card.name || 'Unknown')}</div>
-        <div class="scan-match-sub">${esc(card.set?.name || card.set?.id || '')} #${esc(card.localId || '?')}</div>
-        <div class="scan-match-score">${esc(sourceLabel || 'candidate')}</div>
-        <div class="scan-match-actions">
-          <button class="mini-btn primary" id="scanConfirmAddBtn" data-id="${esc(card.id)}" data-lang="${esc(lang || 'en')}">${inColl ? 'ADD +1' : 'ADD THIS CARD'}</button>
-          ${inColl ? '<span class="badge badge-owned">OWNED</span>' : ''}
-        </div>
-      </div>`;
-  }
-
-  async function showLookupCandidate(detail, lang, sourceLabel, imgData) {
-    const card = normalizeCard(detail, lang);
-    if (els.scanMatches) {
-      els.scanMatches.innerHTML = renderCandidateCard(card, lang, sourceLabel);
-      const btn = document.getElementById('scanConfirmAddBtn');
-      if (btn) btn.addEventListener('click', async () => {
-        btn.disabled = true; btn.textContent = '...';
-        try {
-          const p = await addPrintingById(card.id, lang, 'scan-confirmed');
-          btn.textContent = 'ADDED';
-          addScanLog({ status: 'good', title: 'Added: ' + (p?.name || card.name), text: `${p?.set?.name || card.set?.name || ''} #${p?.localId || card.localId} (${String(lang).toUpperCase()}, ${card.id})`, imgData: p?.image || imgData || '' });
-          setScanStatus('Added ' + (p?.name || card.name) + '.');
-          refreshAfterChange();
-        } catch (err) {
-          console.error(err);
-          btn.textContent = 'ERR';
-          btn.disabled = false;
-          addScanLog({ status: 'warn', title: 'Add failed', text: String(err.message || err), imgData: imgData || '' });
-        }
-      });
-    }
-    setScanStatus(`Found ${card.name} (${card.set?.name || card.set?.id || ''} #${card.localId}). Confirm before adding.`);
-    addScanLog({ status: 'info', title: 'Match found: ' + card.name, text: `${card.set?.name || ''} #${card.localId} (${String(lang).toUpperCase()}, ${card.id}) — confirm to add.`, imgData: imgData || '' , meta: { type: 'candidate', bestId: card.id, bestName: card.name }});
-  }
-
-  function looksLikeSetId(s) {
-    const v = String(s || '').trim().toLowerCase();
-    // TCGdex-ish set ids: base1, sv2a, swsh10, ex15, dp1, hgss1, etc.
-    return /^[a-z]{1,5}[0-9]{0,3}[a-z]{0,2}$/.test(v);
-  }
-
-  // Rank name-search candidates by what the OCR actually read: attack/ability
-  // names that appear in the text, then artwork similarity to the capture.
-  async function rankScanCandidates(cards, ocrText, imgData) {
-    const textKey = norm(ocrText);
-    let captureDescs = null;
-    if (imgData) {
-      try {
-        const cap = await loadImage(imgData);
-        captureDescs = artDescriptorsFromSource(cap, cap.naturalWidth, cap.naturalHeight);
-      } catch (_) { /* no art ranking */ }
-    }
-    const out = [];
-    for (const card of cards) {
-      const mechNames = [
-        ...(card.abilities || []).map(a => a.name),
-        ...(card.attacks || []).map(a => a.name),
-      ].map(norm).filter(n => n.length >= 4);
-      const mechHits = mechNames.filter(n => textKey.includes(n)).length;
-      let art = null;
-      if (captureDescs && card.image) {
-        try {
-          const url = String(card.image).replace('/high.webp', '/low.webp');
-          const im = await loadImage(url);
-          const d = artDescriptorsFromSource(im, im.naturalWidth, im.naturalHeight)[0];
-          art = artDistanceMin(captureDescs, d);
-        } catch (_) { /* image/CORS issue - keep mechanics only */ }
-      }
-      out.push({ card, mechHits, art });
-    }
-    out.sort((a, b) => (b.mechHits - a.mechHits)
-      || ((a.art ?? Infinity) - (b.art ?? Infinity))
-      || String(a.card.set?.releaseDate || '').localeCompare(String(b.card.set?.releaseDate || '')));
-    return out.map(o => ({
-      card: o.card,
-      reason: [
-        o.mechHits ? `${o.mechHits} mechanic hit${o.mechHits === 1 ? '' : 's'}` : '',
-        Number.isFinite(o.art) ? `art ${Math.round(o.art * 10) / 10}` : '',
-      ].filter(Boolean).join(' • ') || 'name match',
-    }));
-  }
-
-  // Shared candidate grid (name matches, number matches) with confirm-to-add.
-  function renderCandidateList(cards, lang, label, reasonById = {}) {
-    if (!els.scanMatches || !cards.length) return;
-    els.scanMatches.innerHTML = cards.map((card, i) => {
-      const inColl = !!(store.printings[card.id] && isOwnedPrinting(store.printings[card.id]));
-      const img = cardImage(card);
-      return `
-        <div class="scan-match-card ${i === 0 ? 'is-best' : ''}">
-          ${img ? `<img class="scan-match-img" src="${esc(img)}" alt="${esc(card.name)}" loading="lazy" />` : ''}
-          <div class="scan-match-name">${esc(card.name || 'Unknown')}</div>
-          <div class="scan-match-sub">${esc(card.set?.name || '')} #${esc(card.localId || '?')}</div>
-          <div class="scan-match-score">${esc(reasonById[card.id] || label || 'match')}</div>
-          <div class="scan-match-actions">
-            <button class="mini-btn primary scan-name-add" data-id="${esc(card.id)}" data-lang="${esc(lang)}">${inColl ? 'ADD +1' : 'ADD'}</button>
-          </div>
-        </div>`;
-    }).join('');
-    $$('.scan-name-add', els.scanMatches).forEach(btn => btn.addEventListener('click', async () => {
-      const id = btn.getAttribute('data-id');
-      const l = btn.getAttribute('data-lang') || lang;
-      btn.disabled = true;
-      btn.textContent = '...';
-      try {
-        const p = await addPrintingById(id, l, 'scan-name-confirmed');
-        btn.textContent = 'ADDED';
-        addScanLog({ status: 'good', title: 'Added: ' + (p?.name || id), text: `${p?.set?.name || ''} #${p?.localId || ''} (${l.toUpperCase()})`, imgData: p?.image || '' });
-        refreshAfterChange();
-      } catch (err) { console.error(err); btn.textContent = 'ERR'; btn.disabled = false; }
-    }));
-  }
-
-  async function handleScanResult({ imgData, text, hints, dbLang }) {
-    const contextRaw = String(els.scanSetContext?.value || '').trim();
-    const contextSet = contextRaw ? await resolveSetToken(contextRaw, dbLang) : '';
-
-    // Trust only set codes that actually exist. OCR reads ordinary card text
-    // ("HP 60", "Basic 20", "ba 2a") as set codes, and the old code looked
-    // those up blindly. Walk the candidates in reliability order and keep the
-    // first one that is a real set ID.
-    if (Array.isArray(hints.candidates) && hints.candidates.length) {
-      let chosen = null;
-      for (const c of hints.candidates) {
-        const known = await isKnownSetId(c.setId, dbLang);
-        if (known !== false) { chosen = c; break; }
-      }
-      if (chosen) {
-        hints.setId = chosen.setId;
-        hints.localId = chosen.localId;
-      } else {
-        const bad = hints.candidates[0];
-        hints.setId = null;
-        hints.localId = hints.numberOnly ? hints.numberOnly.localId : null;
-        setScanStatus('Ignored OCR set code "' + bad.setId + '". Using the printed card number instead.');
-        addScanLog({ status: 'info', title: 'Ignored uncertain set code "' + bad.setId + '-' + bad.localId + '"', text: 'That code is not a real set ID. Falling back to the printed card number.', imgData });
-      }
-    }
-
-    // Printed set size ("58/102") identifies the set when the set code is unreadable.
-    if (!hints.setId && hints.numberOnly && hints.numberOnly.total) {
-      const byTotal = await findSetsByCardTotal(hints.numberOnly.total, dbLang);
-      if (byTotal.length === 1) {
-        hints.setId = byTotal[0].id;
-        hints.localId = hints.numberOnly.localId;
-        addScanLog({ status: 'info', title: 'Set from card count: ' + byTotal[0].name, text: `The printed total (${hints.numberOnly.total}) matches set ${byTotal[0].id}. Confirm the card before adding.`, imgData });
-      } else if (byTotal.length > 1) {
-        const resolved = await resolveNumberAcrossSets(byTotal, hints.numberOnly.localId, dbLang);
-        // If the card name was readable, prefer the set whose card has that name.
-        const guessKey = norm(hints.nameGuess).split(' ')[0] || '';
-        const named = guessKey.length >= 3
-          ? resolved.filter(r => norm(r.detail.name).startsWith(guessKey) || guessKey.startsWith(norm(r.detail.name).split(' ')[0]))
-          : [];
-        if (named.length === 1) {
-          await showLookupCandidate(named[0].detail, dbLang, `Printed ${hints.numberOnly.localId}/${hints.numberOnly.total} + name → ${named[0].id}`, imgData);
-          return;
-        }
-        if (resolved.length === 1) {
-          await showLookupCandidate(resolved[0].detail, dbLang, `Printed ${hints.numberOnly.localId}/${hints.numberOnly.total} → ${resolved[0].id}`, imgData);
-          return;
-        }
-        if (resolved.length > 1) {
-          renderCandidateList(resolved.map(r => normalizeCard(r.detail, dbLang)), dbLang, 'number match');
-          setScanStatus(`Number ${hints.numberOnly.localId} exists in ${resolved.length} sets. Pick the right card (no auto-add).`);
-          addScanLog({ status: 'info', title: `Ambiguous number ${hints.numberOnly.localId}/${hints.numberOnly.total}`, text: `Found in: ${resolved.map(r => r.id).join(', ')}`, imgData });
-          return;
-        }
-        setScanStatus(`Printed total ${hints.numberOnly.total} matches ${byTotal.length} sets (${byTotal.slice(0, 4).map(s => s.id).join(', ')}). Add a Set Context to pick one.`);
-        addScanLog({ status: 'info', title: 'Ambiguous set size', text: `Sets with ${hints.numberOnly.total} cards: ${byTotal.slice(0, 6).map(s => s.id).join(', ')}`, imgData });
-      }
-    }
-
-    // If we got a number but no set, use the scan context set
-    if (!hints.setId && hints.localId && contextSet) {
-      hints.setId = contextSet;
-    }
-    // Also try to extract a bare number if context set is provided and nothing found
-    if (!hints.setId && !hints.localId && contextSet) {
-      const m = String(text || '').match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\b/) || String(text || '').match(/\b(\d{2,3})\b/);
-      if (m) { hints.setId = contextSet; hints.localId = m[1]; }
-    }
-
-    // 1) Number but no set: ask user (no guessing)
-    if (!hints.setId && hints.localId) {
-      setScanStatus('Found card number ' + hints.localId + ' but no set. Type the set name or ID in Set Context, or enter "set-number" in Settings.');
-      addScanLog({ status: 'info', title: 'Number found: ' + hints.localId, text: 'No set ID detected. Pick the set in Set Context or type set-number manually, then scan again.', imgData });
-      pulseSetContext();
-      return;
-    }
-
-    // 2) If we found set+number, LOOK UP (do not auto-add) and require confirmation
-    if (hints.setId && hints.localId) {
-      if (!looksLikeSetId(hints.setId)) {
-        setScanStatus('Ignored uncertain set code "' + hints.setId + '". Type set+number manually (e.g. sv2a-25).');
-        addScanLog({ status: 'warn', title: 'Uncertain set code', text: `OCR guessed "${hints.setId}-${hints.localId}" but that doesn't look like a real set ID. Enter set+number manually.`, imgData });
-        return;
-      }
-      setScanStatus('Found ' + hints.setId + '-' + hints.localId + '. Looking up (confirm before adding)...');
-      try {
-        const { detail, id, lang } = await lookupCardAcrossLangs(hints.setId, hints.localId, dbLang);
-        await showLookupCandidate(detail, lang, `OCR ${hints.setId}-${hints.localId} → ${id}`, imgData);
-        return;
-      } catch (err) {
-        // Expected miss, not a crash: keep it as INFO and fall through to
-        // name/art matching instead of showing a scary ERROR tile.
-        addScanLog({ status: 'info', title: 'Set lookup missed: ' + hints.setId + '-' + hints.localId, text: 'That set+number does not resolve. Falling back to name/art matching.', imgData });
-        setScanStatus('Could not resolve ' + hints.setId + '-' + hints.localId + '. Trying name and art matching...');
-        // fall through to name guess
-      }
-    }
-
-    // 3) Try name guess search (never auto-add)
-    if (hints.nameGuess) {
-      setScanStatus(`Searching by name: "${hints.nameGuess}" (confirm before adding)...`);
-      const langsToTry = langFallbackOrder(dbLang);
-      for (const lang of langsToTry) {
-        try {
-          const results = await searchCardsByName(hints.nameGuess, lang);
-          const list = Array.isArray(results) ? results : [];
-          if (list.length === 1) {
-            const detail = await getCardDetail(list[0].id, lang);
-            await showLookupCandidate(detail, lang, `Name match "${hints.nameGuess}"`, imgData);
-            return;
-          } else if (list.length > 1) {
-            // Show top candidates as visual-match-style choices (no auto-add)
-            const top = list.slice(0, 8);
-            const details = [];
-            for (const r of top) {
-              try { details.push(normalizeCard(await getCardDetail(r.id, lang), lang)); } catch (_) { /* skip */ }
-            }
-            if (details.length) {
-              const ranked = await rankScanCandidates(details, text, imgData);
-              renderCandidateList(ranked.map(r => r.card), lang, 'name match', Object.fromEntries(ranked.map(r => [r.card.id, r.reason])));
-            }
-            addScanLog({ status: 'info', title: `Name candidates: "${hints.nameGuess}"`, text: `${list.length} candidates (${lang.toUpperCase()}). Pick the right one from Matches.`, imgData });
-            setScanStatus(`Found ${list.length} candidates for "${hints.nameGuess}". Pick the correct one (no auto-add).`);
-            return;
-          }
-        } catch (err) {
-          console.warn('name search failed', lang, err);
-        }
-      }
-    }
-
-    // 4) Nothing resolved
-    addScanLog({ status: 'warn', title: 'Could not identify card', text: hints.raw ? `OCR: ${hints.raw.slice(0, 140)}` : 'No text detected. Try manual set+number.', imgData });
-    setScanStatus('Could not identify card. Try TYPE SET + NUMBER, or pick the set in SET CONTEXT and scan again.');
-  }
-
-  async function addScanLog({ status, title, text, imgData, meta }) {
-    const entry = { id: uid(), status: status || 'info', title: title || '', text: text || '', imgData: '', meta: meta || null, ts: now() };
-    const list = getScanLog();
-    list.unshift(entry);
-    while (list.length > 24) list.pop();
-    // Store a small thumbnail to avoid localStorage quota bloat on phones.
-    try { entry.imgData = await makeThumbnail(imgData || '', 240, 0.78); } catch { entry.imgData = ''; }
-    // update stored entry (it’s the same object reference in list)
-    saveScanLog(list);
-    renderScanLog();
-    return entry;
-  }
-
-  function getScanLog() {
-    try {
-      const raw = localStorage.getItem('pokedexScanLogV1');
-      const arr = raw ? JSON.parse(raw) : [];
-      return Array.isArray(arr) ? arr : [];
-    } catch { return []; }
-  }
-  function saveScanLog(list) {
-    try { localStorage.setItem('pokedexScanLogV1', JSON.stringify(list)); } catch { /* quota */ }
-  }
-  function clearScanLog() { saveScanLog([]); renderScanLog(); }
-  function renderScanLog() {
-    const list = getScanLog();
-    if (!els.scanLogList) return;
-    if (!list.length) {
-      els.scanLogList.innerHTML = '<div class="empty-note small">No scans yet.</div>';
-      return;
-    }
-    els.scanLogList.innerHTML = list.map(e => {
-      const status = e.status || 'info';
-      const label = status === 'good' ? 'OK' : status === 'warn' ? 'ERR' : 'INFO';
-      const safeTitle = esc(e.title || 'Scan');
-      if (status === 'warn' && !e.imgData) {
-        return `
-          <button type="button" class="scan-feed-item is-warn" data-scan-id="${esc(e.id)}" title="${safeTitle}">
-            <div class="scan-feed-error">
-              <div class="scan-feed-error-icon">!</div>
-              <div class="scan-feed-error-label">ERROR</div>
-            </div>
-            <span class="scan-feed-badge">${label}</span>
-          </button>`;
-      }
-      if (e.imgData) {
-        return `
-          <button type="button" class="scan-feed-item ${status === 'good' ? 'is-good' : status === 'warn' ? 'is-warn' : 'is-info'}" data-scan-id="${esc(e.id)}" title="${safeTitle}">
-            <img src="${e.imgData}" alt="${safeTitle}" loading="lazy" />
-            <span class="scan-feed-badge">${label}</span>
-          </button>`;
-      }
-      return `
-        <button type="button" class="scan-feed-item ${status === 'good' ? 'is-good' : status === 'warn' ? 'is-warn' : 'is-info'}" data-scan-id="${esc(e.id)}" title="${safeTitle}">
-          <div class="scan-feed-error" style="background:#ece8d8;color:#5a5a4a;">
-            <div class="scan-feed-error-icon" style="background:#6078a0;border-color:#3a4a70;">i</div>
-            <div class="scan-feed-error-label" style="color:#4a5a6a;">INFO</div>
-          </div>
-          <span class="scan-feed-badge">${label}</span>
-        </button>`;
-    }).join('');
-
-    els.scanLogList.querySelectorAll('[data-scan-id]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const id = btn.getAttribute('data-scan-id');
-        const entry = list.find(x => x.id === id);
-        if (entry) openScanDetail(entry);
-      });
-    });
-  }
-
-  async function runScanManual() {
-    const raw = String(els.scanManualInput.value || '').trim();
-    if (!raw) { setScanStatus('Enter a name or set-number (e.g. sv2a-001).'); return; }
-    const dbLang = els.scanApiLangSelect.value || 'en';
-    const contextRaw = String(els.scanSetContext?.value || '').trim();
-    const contextSet = contextRaw ? await resolveSetToken(contextRaw, dbLang) : '';
-    // Number-only with context set
-    const numOnly = raw.match(/^(\d+[a-zA-Z]?)$/);
-    if (numOnly && contextSet) {
-      setScanStatus('Resolving ' + contextSet + '-' + numOnly[1] + '...');
-      try {
-        const { printing: p, id, lang } = await resolveCardIdAcrossLangs(contextSet, numOnly[1], dbLang);
-        addScanLog({ status: 'good', title: 'Added: ' + p.name, text: (p.set?.name || '') + ' #' + p.localId + ' (' + lang.toUpperCase() + ', ' + id + ')', imgData: '' });
-        setScanStatus('Added ' + p.name + ' (' + id + ', ' + lang.toUpperCase() + ').');
-        els.scanManualInput.value = '';
-        refreshAfterChange();
-        return;
-      } catch (err) {
-        setScanStatus('Could not resolve "' + contextSet + '-' + numOnly[1] + '".');
-        return;
-      }
-    }
-    // Try parse as set-number
-    const m = raw.match(/^([a-zA-Z0-9]+)[-\s]+(\d+[a-zA-Z]?)$/);
-    if (m) {
-      setScanStatus(`Resolving ${m[1].toLowerCase()}-${m[2]}...`);
-      try {
-        const { printing: p, id, lang } = await resolveCardIdAcrossLangs(m[1], m[2], dbLang);
-        addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || ''} #${p.localId} (${lang.toUpperCase()}, ${id})`, imgData: '' });
-        setScanStatus(`Added ${p.name} (${id}, ${lang.toUpperCase()}).`);
-        els.scanManualInput.value = '';
-        refreshAfterChange();
-        return;
-      } catch (err) {
-        setScanStatus(`Could not resolve "${m[1].toLowerCase()}-${m[2]}". Try a different set ID/number or DB language.`);
-        return;
-      }
-    }
-    // Treat as name search
-    setLibraryMode('pokemon');
-    els.libraryQueryInput.value = raw;
-    showTab('library');
-    runLibrarySearch();
-    setScanStatus(`Sent "${raw}" to Library search.`);
-  }
-
+  // ---- wiring ---------------------------------------------------------------------
   function bindScanner() {
     els.cameraScanBtn.addEventListener('click', toggleScanner);
     if (els.scanFabBtn) els.scanFabBtn.addEventListener('click', toggleScanner);
     els.scannerCloseBtn.addEventListener('click', closeScanner);
-    els.scanStartBtn.addEventListener('click', () => { if (ui.scanStream) stopCamera(); else startCamera(); });
-    els.scanCaptureBtn.addEventListener('click', runVisualMatchCapture);
-    if (els.scanOcrBtn) els.scanOcrBtn.addEventListener('click', runScanCapture);
-    if (els.scanApiLangSelect) els.scanApiLangSelect.addEventListener('change', () => {
-      const list = document.getElementById('scanSetContextList');
-      if (list) list.dataset.lang = '';
-      populateSetContextList().catch(() => {});
+    els.scanStartBtn.addEventListener('click', () => { if (scanState.stream) stopCamera(); else startCamera(); });
+    els.scanCaptureBtn.addEventListener('click', scanCaptureOnce);
+    els.scanAutoBtn.addEventListener('click', () => {
+      if (scanState.auto) setAutoScan(false);
+      else { setAutoScan(true); if (!scanState.stream) startCamera(); }
+    });
+    els.scanSettingsBtn.addEventListener('click', openScanSettings);
+    els.scanSettingsCloseBtn.addEventListener('click', closeScanSettings);
+    els.scanSettingsBackdrop.addEventListener('click', closeScanSettings);
+    if (els.scanDetailCloseBtn) els.scanDetailCloseBtn.addEventListener('click', closeScanDetail);
+    if (els.scanDetailBackdrop) els.scanDetailBackdrop.addEventListener('click', closeScanDetail);
+    if (els.scanManualShortcutBtn) els.scanManualShortcutBtn.addEventListener('click', () => {
+      openScanSettings();
+      setTimeout(() => { try { els.scanManualInput?.focus(); } catch (_) {} }, 60);
     });
     els.scanManualBtn.addEventListener('click', runScanManual);
-    els.scanManualInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runScanManual(); });
-    if (els.scanPhotoInput) els.scanPhotoInput.addEventListener('change', async (e) => {
+    if (els.scanManualInput) els.scanManualInput.addEventListener('keydown', e => { if (e.key === 'Enter') runScanManual(); });
+    els.scanClearBtn.addEventListener('click', clearScanLog);
+    els.scanPhotoInput.addEventListener('change', async e => {
       const file = e.target.files?.[0];
       e.target.value = '';
       if (!file) return;
       try {
-        const dataUrl = await new Promise((res, rej) => {
-          const r = new FileReader();
-          r.onload = () => res(String(r.result || ''));
-          r.onerror = () => rej(r.error);
-          r.readAsDataURL(file);
-        });
-        if (!dataUrl) return;
-        setScanStatus('Scanning photo at full resolution...');
-        await runScanCapture(dataUrl);
+        const dataUrl = await fileToDataUrl(file);
+        const img = await loadImageEl(dataUrl);
+        const source = makeCanvas(img.naturalWidth, img.naturalHeight);
+        canvasCtx(source).drawImage(img, 0, 0);
+        scanSetStatus('Scanning photo...');
+        await scanRunOnCanvas(source, 'photo');
       } catch (err) {
         console.error(err);
-        setScanStatus('Could not read that photo: ' + (err.message || err));
+        scanSetStatus('Could not read that photo: ' + (err.message || err), 'bad');
       }
     });
-    els.scanClearBtn.addEventListener('click', clearScanLog);
-
-    if (els.scanSettingsBtn) els.scanSettingsBtn.addEventListener('click', openScanSettings);
-    if (els.scanSettingsCloseBtn) els.scanSettingsCloseBtn.addEventListener('click', closeScanSettings);
-    if (els.scanSettingsBackdrop) els.scanSettingsBackdrop.addEventListener('click', closeScanSettings);
-    const manualShortcut = document.getElementById('scanManualShortcutBtn');
-    if (manualShortcut) manualShortcut.addEventListener('click', () => { openScanSettings(); setTimeout(() => { try { els.scanManualInput?.focus(); } catch(_){} }, 60); });
-    if (els.scanDetailCloseBtn) els.scanDetailCloseBtn.addEventListener('click', closeScanDetail);
-    if (els.scanDetailBackdrop) els.scanDetailBackdrop.addEventListener('click', closeScanDetail);
     if (els.detailCloseBtn) els.detailCloseBtn.addEventListener('click', closeDetailModal);
     if (els.detailModalBackdrop) els.detailModalBackdrop.addEventListener('click', closeDetailModal);
     if (els.detailLoadCardsBtn) els.detailLoadCardsBtn.addEventListener('click', () => { loadDetailAllCards(true); });
     if (els.detailCardLangSelect) els.detailCardLangSelect.addEventListener('change', () => { loadDetailAllCards(true); });
 
-    document.addEventListener('keydown', (e) => {
+    document.addEventListener('keydown', e => {
       if (e.key !== 'Escape') return;
       if (els.scanDetailModal && !els.scanDetailModal.classList.contains('hidden')) { closeScanDetail(); return; }
       if (els.scanSettingsModal && !els.scanSettingsModal.classList.contains('hidden')) { closeScanSettings(); return; }
       if (els.detailModal && !els.detailModal.classList.contains('hidden')) { closeDetailModal(); return; }
       if (els.scannerDrawer && !els.scannerDrawer.classList.contains('hidden')) { closeScanner(); return; }
     });
+  }
+
+  // Debug handle for troubleshooting scans from the console.
+  // Open the app with ?scanDebug in the URL to get it.
+  if (new URLSearchParams(location.search).has('scanDebug')) {
+    window.__scanDebug = {
+      state: scanState,
+      loadIndex: scanLoadIndex,
+      loadModel: scanEnsureModel,
+      embed: scanEmbedCanvas,
+      nearest: scanNearestArt,
+      detectCardBox,
+      cardCanvasFrom,
+      deskewCanvas,
+      analyzeCapture,
+      cropRegion,
+      preprocessForOcr,
+      ocr: scanOcrCanvas,
+      cleanName: scanCleanName,
+      fuzzyNames: scanFuzzyNames,
+      parseNumbers: parseNumberReadings,
+      identify: scanIdentify,
+      loadImage: loadImageEl,
+      loadSetMeta: scanLoadSetMeta,
+    };
   }
 
   // -------------------- EXPORT / IMPORT --------------------
@@ -3836,7 +4001,7 @@
     renderScanLog();
     applyGameMode();
     setupHelpToggles();
-    syncScannerButtons();
+    scanSyncButtons();
 
     if (isLoggedIn()) {
       showApp();
