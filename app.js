@@ -153,8 +153,44 @@
     return fetchJson(`${API_BASE}/${encodeURIComponent(lang)}/cards?name=${q}`);
   }
 
+  async function searchCardsByIllustrator(illustrator, lang = 'en') {
+    const q = encodeURIComponent(String(illustrator || '').trim());
+    if (!q) return [];
+    return fetchJson(`${API_BASE}/${encodeURIComponent(lang)}/cards?illustrator=${q}`);
+  }
+
   async function getSet(setId, lang = 'en') {
     return fetchJson(`${API_BASE}/${encodeURIComponent(lang)}/sets/${encodeURIComponent(setId)}`);
+  }
+
+  // Cached set-id lists, so OCR guesses like "ba" can be checked against real sets.
+  const setListCache = new Map(); // lang -> Set<string> | null (null = could not fetch)
+  async function getSetIds(lang) {
+    const l = String(lang || 'en').toLowerCase();
+    if (setListCache.has(l)) return setListCache.get(l);
+    try {
+      const sets = await fetchJson(`${API_BASE}/${encodeURIComponent(l)}/sets`);
+      const ids = new Set((Array.isArray(sets) ? sets : []).map(s => String(s.id || '').toLowerCase()).filter(Boolean));
+      setListCache.set(l, ids);
+      return ids;
+    } catch {
+      setListCache.set(l, null);
+      return null;
+    }
+  }
+
+  // true = real set, false = definitely not a set, null = could not check (offline)
+  async function isKnownSetId(setId, dbLang) {
+    const id = String(setId || '').toLowerCase();
+    if (!id) return false;
+    let checked = false;
+    for (const lang of langFallbackOrder(dbLang)) {
+      const ids = await getSetIds(lang);
+      if (!ids) continue;
+      checked = true;
+      if (ids.has(id)) return true;
+    }
+    return checked ? false : null;
   }
 
   // -------------------- CARD NORMALIZATION / GROUPING --------------------
@@ -661,6 +697,7 @@
     collectionQuery: '',
     collectionSort: 'evo-az', // evo-az | dex | az
     libraryLang: 'en',
+    libraryMode: 'pokemon', // pokemon | set
     scanStream: null,
     scanBusy: false,
     detailCards: { key: null, lang: 'en', cards: [], loading: false },
@@ -724,30 +761,36 @@
     detailAllCards: $('detailAllCards'),
 
     // library
-    librarySearchInput: $('librarySearchInput'),
-    librarySearchBtn: $('librarySearchBtn'),
+    libraryQueryInput: $('libraryQueryInput'),
+    libraryActionBtn: $('libraryActionBtn'),
+    libraryModePokemon: $('libraryModePokemon'),
+    libraryModeSets: $('libraryModeSets'),
     libraryLangSelect: $('libraryLangSelect'),
-    librarySearchStatus: $('librarySearchStatus'),
+    libraryStatus: $('libraryStatus'),
     libraryResults: $('libraryResults'),
+    manualAddModal: $('manualAddModal'),
+    manualAddBackdrop: $('manualAddBackdrop'),
+    manualAddOpenBtn: $('manualAddOpenBtn'),
+    manualAddCloseBtn: $('manualAddCloseBtn'),
     manualSetInput: $('manualSetInput'),
     manualNumInput: $('manualNumInput'),
     manualLangSelect: $('manualLangSelect'),
     manualAddBtn: $('manualAddBtn'),
     manualAddStatus: $('manualAddStatus'),
-    setBrowseInput: $('setBrowseInput'),
-    setBrowseLangSelect: $('setBrowseLangSelect'),
-    setBrowseBtn: $('setBrowseBtn'),
-    setBrowseStatus: $('setBrowseStatus'),
-    setBrowseResults: $('setBrowseResults'),
 
     // goals
     goalTypeSelect: $('goalTypeSelect'),
+    goalTypeHint: $('goalTypeHint'),
     goalGenSelect: $('goalGenSelect'),
     goalSetInput: $('goalSetInput'),
+    goalSpeciesInput: $('goalSpeciesInput'),
+    goalArtistInput: $('goalArtistInput'),
+    goalTeamTarget: $('goalTeamTarget'),
     goalCustomName: $('goalCustomName'),
     goalCustomTarget: $('goalCustomTarget'),
     goalAddBtn: $('goalAddBtn'),
     goalStatus: $('goalStatus'),
+    goalsList: $('goalsList'),
     goalsList: $('goalsList'),
     goalsPriorityList: $('goalsPriorityList'),
     goalsSetBars: $('goalsSetBars'),
@@ -916,7 +959,7 @@
         <div class="priority-row">
           <div class="priority-name"><span>${esc(padDex(g.dex !== 99999 ? g.dex : '---'))}</span>${esc(g.name)}</div>
           <div class="priority-bar"><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>
-          <div class="priority-count">${g.ownedVariantCount}/4 • need ${need}</div>
+          <div class="priority-count" title="Distinct ability variants owned toward the 4 needed to be playable">${g.ownedVariantCount}/4 • need ${need}</div>
         </div>`;
     }).join('');
   }
@@ -959,10 +1002,10 @@
     }
 
     // Wire row clicks
-    $('.poke-row[data-key]', els.collectionList).forEach(row => {
+    $$('.poke-row[data-key]', els.collectionList).forEach(row => {
       row.addEventListener('click', () => {
         ui.selectedKey = row.getAttribute('data-key');
-        $('.poke-row.selected', els.collectionList).forEach(r => r.classList.remove('selected'));
+        $$('.poke-row.selected', els.collectionList).forEach(r => r.classList.remove('selected'));
         row.classList.add('selected');
         const groupsAll = buildPokemonGroups();
         const g = groupsAll.find(x => x.key === ui.selectedKey);
@@ -1002,12 +1045,13 @@
       ? `<img class="poke-row-thumb" src="${esc(thumb)}" alt="${esc(g.name)}" loading="lazy" />`
       : (g.display?.image ? `<img class="poke-row-thumb" src="${esc(g.display.image)}" alt="${esc(g.name)}" loading="lazy" />` : `<div class="poke-row-thumb-empty">?</div>`);
 
+    const badgeTitle = 'Distinct ability variants owned toward the 4 needed to be playable';
     let badge = '';
-    if (g.isPlayable) badge = '<span class="badge badge-playable">PLAYABLE</span>';
-    else if (g.nearPlayable) badge = `<span class="badge badge-partial">${g.ownedVariantCount}/4</span>`;
-    else badge = '<span class="badge badge-missing">0/4</span>';
+    if (g.isPlayable) badge = `<span class="badge badge-playable" title="${badgeTitle}">PLAYABLE</span>`;
+    else if (g.nearPlayable) badge = `<span class="badge badge-partial" title="${badgeTitle}">${g.ownedVariantCount}/4</span>`;
+    else badge = `<span class="badge badge-missing" title="${badgeTitle}">0/4</span>`;
 
-    const sub = `${g.ownedVariantCount}/${g.totalVariantCount} variants • ${g.totalCopies} cards`;
+    const sub = `${g.ownedVariantCount}/${g.totalVariantCount} variants • ${g.totalCopies} card${g.totalCopies === 1 ? '' : 's'}`;
 
     return `
       <div class="poke-row ${ui.selectedKey === g.key ? 'selected' : ''}" data-key="${esc(g.key)}" role="button" tabindex="0">
@@ -1554,7 +1598,8 @@
           const name = evoNode.getAttribute('title') || '';
           if (name) {
             showTab('library');
-            els.librarySearchInput.value = name;
+            setLibraryMode('pokemon');
+            els.libraryQueryInput.value = name;
             runLibrarySearch();
           }
         }
@@ -1590,30 +1635,31 @@
 
   // -------------------- LIBRARY: SEARCH --------------------
   async function runLibrarySearch() {
-    const name = String(els.librarySearchInput.value || '').trim();
+    const name = String(els.libraryQueryInput.value || '').trim();
     const lang = els.libraryLangSelect.value || 'en';
-    if (!name) { els.librarySearchStatus.textContent = 'Enter a Pokémon name to search.'; return; }
-    els.librarySearchStatus.textContent = `Searching ${lang.toUpperCase()} cards for "${name}"...`;
+    if (!name) { els.libraryStatus.textContent = 'Enter a Pokémon name to search.'; return; }
+    els.libraryStatus.textContent = `Searching ${lang.toUpperCase()} cards for "${name}"...`;
     els.libraryResults.innerHTML = '';
     try {
       const results = await searchCardsByName(name, lang);
       const list = Array.isArray(results) ? results : [];
       if (!list.length) {
-        els.librarySearchStatus.textContent = `No cards found for "${name}" (${lang.toUpperCase()}). Try another language or spelling.`;
+        els.libraryStatus.textContent = `No cards found for "${name}" (${lang.toUpperCase()}). Try another language or spelling.`;
         return;
       }
       const limited = list.slice(0, 60);
-      els.librarySearchStatus.textContent = `Found ${list.length} card(s). Loading details for ${limited.length}...`;
+      els.libraryStatus.textContent = `Found ${list.length} card(s). Loading details for ${limited.length}...`;
       const details = await mapLimit(limited, 6, async (c) => {
         try { return await getCardDetail(c.id, lang); } catch { return { ...c, _partial: true }; }
       });
       // Cache details in store as catalog entries? No - only store when added. But we need them for display.
       // Render results grouped by pokemon
       renderLibraryResults(details, lang, list.length);
-      els.librarySearchStatus.textContent = `Showing ${details.length} of ${list.length} result(s) (${lang.toUpperCase()}). Unique ability variants shown (earliest print). Click OWN THIS to mark a variant as owned.`;
+      els.libraryResults.scrollTop = 0;
+      els.libraryStatus.textContent = `Showing ${details.length} of ${list.length} result(s) (${lang.toUpperCase()}). Unique ability variants shown (earliest print). Tick "Owned?" to mark a variant as owned.`;
     } catch (err) {
       console.error(err);
-      els.librarySearchStatus.textContent = `Search failed: ${err.message || err}`;
+      els.libraryStatus.textContent = `Search failed: ${err.message || err}`;
     }
   }
 
@@ -1662,7 +1708,7 @@
     }).join('');
 
     // Wire add buttons
-    $('.lib-add-btn', els.libraryResults).forEach(btn => {
+    $$('.lib-add-btn', els.libraryResults).forEach(btn => {
       btn.addEventListener('click', async () => {
         const id = btn.getAttribute('data-id');
         const cardLang = btn.getAttribute('data-lang') || lang;
@@ -1695,7 +1741,7 @@
     });
 
     // Wire owned checkboxes (fast toggle)
-    $('.own-check-input', els.libraryResults).forEach(cb => {
+    $$('.own-check-input', els.libraryResults).forEach(cb => {
       cb.addEventListener('change', async () => {
         const id = cb.getAttribute('data-id');
         const cardLang = cb.getAttribute('data-lang') || lang;
@@ -1787,6 +1833,18 @@
   }
 
   // -------------------- LIBRARY: MANUAL ADD --------------------
+  function openManualAddModal() {
+    if (!els.manualAddModal) return;
+    els.manualAddModal.classList.remove('hidden');
+    els.manualAddModal.setAttribute('aria-hidden', 'false');
+    els.manualSetInput.focus();
+  }
+  function closeManualAddModal() {
+    if (!els.manualAddModal) return;
+    els.manualAddModal.classList.add('hidden');
+    els.manualAddModal.setAttribute('aria-hidden', 'true');
+  }
+
   async function runManualAdd() {
     const setId = String(els.manualSetInput.value || '').trim().toLowerCase();
     const num = String(els.manualNumInput.value || '').trim();
@@ -1806,11 +1864,11 @@
 
   // -------------------- LIBRARY: SET BROWSE --------------------
   async function runSetBrowse() {
-    const setId = String(els.setBrowseInput.value || '').trim().toLowerCase();
-    const lang = els.setBrowseLangSelect.value || 'en';
-    if (!setId) { els.setBrowseStatus.textContent = 'Enter a set ID.'; return; }
-    els.setBrowseStatus.textContent = 'Loading set ' + setId + ' (' + lang.toUpperCase() + ')...';
-    els.setBrowseResults.innerHTML = '';
+    const setId = String(els.libraryQueryInput.value || '').trim().toLowerCase();
+    const lang = els.libraryLangSelect.value || 'en';
+    if (!setId) { els.libraryStatus.textContent = 'Enter a set ID.'; return; }
+    els.libraryStatus.textContent = 'Loading set ' + setId + ' (' + lang.toUpperCase() + ')...';
+    els.libraryResults.innerHTML = '';
     try {
       let usedLang = lang;
       let setData = await getSet(setId, lang);
@@ -1818,7 +1876,7 @@
       if (!cards.length) {
         const fallbacks = langFallbackOrder(lang).filter(l => l !== lang);
         for (const fb of fallbacks) {
-          els.setBrowseStatus.textContent = 'No cards in ' + lang.toUpperCase() + ' for "' + setId + '", trying ' + fb.toUpperCase() + '...';
+          els.libraryStatus.textContent = 'No cards in ' + lang.toUpperCase() + ' for "' + setId + '", trying ' + fb.toUpperCase() + '...';
           try {
             const fbData = await getSet(setId, fb);
             const fbCards = Array.isArray(fbData.cards) ? fbData.cards : [];
@@ -1827,15 +1885,15 @@
         }
       }
       if (!cards.length) {
-        els.setBrowseStatus.textContent = 'Set "' + setId + '" has no cards in TCGdex for ' + lang.toUpperCase() + ' (also tried JA/EN fallbacks).';
+        els.libraryStatus.textContent = 'Set "' + setId + '" has no cards in TCGdex for ' + lang.toUpperCase() + ' (also tried JA/EN fallbacks).';
         return;
       }
       // Count owned
       const ownedCount = cards.filter(c => store.printings[c.id] && isOwnedPrinting(store.printings[c.id])).length;
       const total = setData.cardCount?.total || cards.length;
-      els.setBrowseStatus.textContent = '';
+      els.libraryStatus.textContent = '';
 
-      els.setBrowseResults.innerHTML = `
+      els.libraryResults.innerHTML = `
         <div class="set-browse-header">
           <div>
             <div class="set-browse-name">${esc(setData.name || setId)} <span style="color:#6a6658;font-weight:700;">(${esc(setId)})</span></div>
@@ -1848,8 +1906,9 @@
         </div>
         ${cards.map(card => renderSetBrowseRow(card, usedLang, setData)).join('')}
       `;
+      els.libraryResults.scrollTop = 0;
 
-      $$('.set-add-btn', els.setBrowseResults).forEach(btn => {
+      $$('.set-add-btn', els.libraryResults).forEach(btn => {
         btn.addEventListener('click', async () => {
           const id = btn.getAttribute('data-id');
           const cardLang = btn.getAttribute('data-lang') || lang;
@@ -1861,6 +1920,13 @@
             btn.classList.remove('primary');
             const row = btn.closest('.search-printing-row');
             if (row) row.classList.add('in-collection');
+            // Keep the "x/y owned" counter in sync without reloading the set.
+            const prog = document.getElementById('setBrowseProgress');
+            if (prog) {
+              const m = prog.textContent.match(/(\d+)\s*\/\s*(\d+)/);
+              const owned = els.libraryResults.querySelectorAll('.search-printing-row.in-collection').length;
+              if (m) prog.textContent = `${owned}/${m[2]} owned`;
+            }
             refreshAfterChange();
           } catch (err) {
             console.error(err);
@@ -1890,7 +1956,7 @@
       }
     } catch (err) {
       console.error(err);
-      els.setBrowseStatus.textContent = `Could not load set "${setId}": ${err.message || err}`;
+      els.libraryStatus.textContent = `Could not load set "${setId}": ${err.message || err}`;
     }
   }
 
@@ -1912,24 +1978,69 @@
       </div>`;
   }
 
+  function setLibraryMode(mode) {
+    ui.libraryMode = mode === 'set' ? 'set' : 'pokemon';
+    const isSet = ui.libraryMode === 'set';
+    els.libraryModePokemon.classList.toggle('active', !isSet);
+    els.libraryModeSets.classList.toggle('active', isSet);
+    els.libraryModePokemon.setAttribute('aria-pressed', String(!isSet));
+    els.libraryModeSets.setAttribute('aria-pressed', String(isSet));
+    els.libraryQueryInput.placeholder = isSet ? 'Set ID (e.g. base1, sv2a, swsh1)' : 'Search Pokémon name (e.g. Pikachu, Eevee)...';
+    els.libraryActionBtn.textContent = isSet ? 'LOAD SET' : 'SEARCH';
+  }
+
+  function runLibraryAction() {
+    if (ui.libraryMode === 'set') runSetBrowse();
+    else runLibrarySearch();
+  }
+
   function bindLibrary() {
-    els.librarySearchBtn.addEventListener('click', runLibrarySearch);
-    els.librarySearchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runLibrarySearch(); });
+    setLibraryMode(ui.libraryMode);
+    els.libraryModePokemon.addEventListener('click', () => setLibraryMode('pokemon'));
+    els.libraryModeSets.addEventListener('click', () => setLibraryMode('set'));
+    els.libraryActionBtn.addEventListener('click', runLibraryAction);
+    els.libraryQueryInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runLibraryAction(); });
+
+    // Manual add modal
+    els.manualAddOpenBtn.addEventListener('click', openManualAddModal);
+    els.manualAddCloseBtn.addEventListener('click', closeManualAddModal);
+    els.manualAddBackdrop.addEventListener('click', closeManualAddModal);
     els.manualAddBtn.addEventListener('click', runManualAdd);
     els.manualNumInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runManualAdd(); });
-    els.setBrowseBtn.addEventListener('click', runSetBrowse);
-    els.setBrowseInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runSetBrowse(); });
+    els.manualSetInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') els.manualNumInput.focus(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (els.manualAddModal && !els.manualAddModal.classList.contains('hidden')) closeManualAddModal();
+    });
   }
 
   // -------------------- GOALS --------------------
+  const GOAL_TYPE_HINTS = {
+    generation: 'Counts unique Pokémon owned in one generation (e.g. 2/151 for Kanto).',
+    livingdex: 'The classic living dex binder: one card for every species (1025).',
+    set: 'Counts every owned printing in one set against its total card count - a master set.',
+    species: 'Counts every English printing you own of one Pokémon against its full English checklist.',
+    langrun: 'Needs at least one card of one Pokémon in each of the 4 main languages (EN/JA/KO/ZH-TW).',
+    artist: 'Counts English printings illustrated by one artist against their full English catalogue.',
+    team: 'Counts PLAYABLE Pokémon (4 ability variants owned) toward a team size - the game mode.',
+    custom: 'A simple counter you name and step up or down yourself.',
+  };
+
+  function updateGoalTypeFields() {
+    const t = els.goalTypeSelect.value;
+    els.goalGenSelect.classList.toggle('hidden', t !== 'generation');
+    els.goalSetInput.classList.toggle('hidden', t !== 'set');
+    els.goalSpeciesInput.classList.toggle('hidden', !(t === 'species' || t === 'langrun'));
+    els.goalArtistInput.classList.toggle('hidden', t !== 'artist');
+    els.goalTeamTarget.classList.toggle('hidden', t !== 'team');
+    els.goalCustomName.classList.toggle('hidden', t !== 'custom');
+    els.goalCustomTarget.classList.toggle('hidden', t !== 'custom');
+    if (els.goalTypeHint) els.goalTypeHint.textContent = GOAL_TYPE_HINTS[t] || '';
+  }
+
   function bindGoals() {
-    els.goalTypeSelect.addEventListener('change', () => {
-      const t = els.goalTypeSelect.value;
-      els.goalGenSelect.classList.toggle('hidden', t !== 'generation');
-      els.goalSetInput.classList.toggle('hidden', t !== 'set');
-      els.goalCustomName.classList.toggle('hidden', t !== 'custom');
-      els.goalCustomTarget.classList.toggle('hidden', t !== 'custom');
-    });
+    els.goalTypeSelect.addEventListener('change', updateGoalTypeFields);
+    updateGoalTypeFields();
 
     els.goalAddBtn.addEventListener('click', async () => {
       const type = els.goalTypeSelect.value;
@@ -1975,6 +2086,74 @@
           els.goalStatus.textContent = `Added goal: ${name} master set.`;
           els.goalSetInput.value = '';
           renderGoals();
+        } else if (type === 'livingdex') {
+          if (store.goals.some(g => g.type === 'livingdex')) {
+            els.goalStatus.textContent = 'A Living Dex goal already exists.';
+            return;
+          }
+          store.goals.push({ id: uid(), type: 'livingdex', name: 'Living Dex - All Species', target: 1025, createdAt: now() });
+          saveStore();
+          els.goalStatus.textContent = 'Added goal: Living Dex.';
+          renderGoals();
+        } else if (type === 'species' || type === 'langrun') {
+          const q = String(els.goalSpeciesInput.value || '').trim();
+          if (!q) { els.goalStatus.textContent = 'Enter a Pokémon name.'; return; }
+          els.goalStatus.textContent = `Looking up "${q}"...`;
+          const results = await searchCardsByName(q, 'en');
+          if (!Array.isArray(results) || !results.length) {
+            els.goalStatus.textContent = `No English cards found for "${q}".`;
+            return;
+          }
+          const first = await getCardDetail(results[0].id, 'en');
+          const dex = Array.isArray(first.dexId) ? first.dexId[0] : first.dexId;
+          if (!dex) { els.goalStatus.textContent = `"${q}" did not resolve to a Pokémon.`; return; }
+          const speciesName = first.name || q;
+          if (type === 'species') {
+            if (store.goals.some(g => g.type === 'species' && g.dex === dex)) {
+              els.goalStatus.textContent = `A card goal for ${speciesName} already exists.`;
+              return;
+            }
+            store.goals.push({ id: uid(), type: 'species', dex, name: `${speciesName} - Every Card (English)`, target: results.length, createdAt: now() });
+            els.goalStatus.textContent = `Added goal: ${speciesName} - ${results.length} English printings.`;
+          } else {
+            if (store.goals.some(g => g.type === 'langrun' && g.dex === dex)) {
+              els.goalStatus.textContent = `A language goal for ${speciesName} already exists.`;
+              return;
+            }
+            store.goals.push({ id: uid(), type: 'langrun', dex, name: `${speciesName} - Every Language`, target: 4, createdAt: now() });
+            els.goalStatus.textContent = `Added goal: ${speciesName} in every language.`;
+          }
+          els.goalSpeciesInput.value = '';
+          renderGoals();
+        } else if (type === 'artist') {
+          const artist = String(els.goalArtistInput.value || '').trim();
+          if (!artist) { els.goalStatus.textContent = 'Enter an illustrator name.'; return; }
+          const artistKey = norm(artist);
+          if (store.goals.some(g => g.type === 'artist' && g.artistKey === artistKey)) {
+            els.goalStatus.textContent = `A goal for ${artist} already exists.`;
+            return;
+          }
+          els.goalStatus.textContent = `Counting English cards by ${artist}...`;
+          const results = await searchCardsByIllustrator(artist, 'en');
+          if (!Array.isArray(results) || !results.length) {
+            els.goalStatus.textContent = `No English cards found by "${artist}". Check the spelling.`;
+            return;
+          }
+          store.goals.push({ id: uid(), type: 'artist', artist, artistKey, name: `${artist} - Artist Collection`, target: results.length, createdAt: now() });
+          saveStore();
+          els.goalStatus.textContent = `Added goal: ${artist} - ${results.length} English printings.`;
+          els.goalArtistInput.value = '';
+          renderGoals();
+        } else if (type === 'team') {
+          const target = Math.max(1, Number(els.goalTeamTarget.value) || 6);
+          if (store.goals.some(g => g.type === 'team' && g.target === target)) {
+            els.goalStatus.textContent = `A playable team goal of ${target} already exists.`;
+            return;
+          }
+          store.goals.push({ id: uid(), type: 'team', name: `Playable Team (${target})`, target, createdAt: now() });
+          saveStore();
+          els.goalStatus.textContent = `Added goal: playable team of ${target}.`;
+          renderGoals();
         } else if (type === 'custom') {
           const name = String(els.goalCustomName.value || '').trim();
           const target = Math.max(1, Number(els.goalCustomTarget.value) || 0);
@@ -2010,6 +2189,35 @@
       const target = Math.max(1, Number(goal.target) || 1);
       return { current: owned, target, pct: Math.min(100, Math.round((owned / target) * 100)), label: `${owned} of ${target} printings owned` };
     }
+    if (goal.type === 'livingdex') {
+      const owned = groups.filter(g => g.dex >= 1 && g.dex <= 1025).length;
+      const target = Math.max(1, Number(goal.target) || 1025);
+      return { current: owned, target, pct: Math.min(100, Math.round((owned / target) * 100)), label: `${owned} of ${target} species owned` };
+    }
+    if (goal.type === 'species') {
+      const dex = Number(goal.dex);
+      const owned = ownedPrintings.filter(p => dexNum(p) === dex && String(p.lang || 'en').toLowerCase() === 'en').length;
+      const target = Math.max(1, Number(goal.target) || 1);
+      return { current: owned, target, pct: Math.min(100, Math.round((owned / target) * 100)), label: `${owned} of ${target} English printings` };
+    }
+    if (goal.type === 'langrun') {
+      const dex = Number(goal.dex);
+      const langs = new Set(ownedPrintings.filter(p => dexNum(p) === dex).map(p => String(p.lang || 'en').toLowerCase()));
+      const counted = ['en', 'ja', 'ko', 'zh-tw'].filter(l => langs.has(l));
+      const target = Math.max(1, Number(goal.target) || 4);
+      return { current: counted.length, target, pct: Math.min(100, Math.round((counted.length / target) * 100)), label: `${counted.length} of ${target} languages${counted.length ? ' (' + counted.join(', ').toUpperCase() + ')' : ''}` };
+    }
+    if (goal.type === 'artist') {
+      const key = goal.artistKey || norm(goal.artist);
+      const owned = ownedPrintings.filter(p => String(p.lang || 'en').toLowerCase() === 'en' && norm(p.illustrator) === key).length;
+      const target = Math.max(1, Number(goal.target) || 1);
+      return { current: owned, target, pct: Math.min(100, Math.round((owned / target) * 100)), label: `${owned} of ${target} English printings` };
+    }
+    if (goal.type === 'team') {
+      const playable = groups.filter(g => g.isPlayable).length;
+      const target = Math.max(1, Number(goal.target) || 6);
+      return { current: playable, target, pct: Math.min(100, Math.round((playable / target) * 100)), label: `${playable} of ${target} playable Pokémon` };
+    }
     if (goal.type === 'custom') {
       // Custom goals: current is manually not tracked; we use owned unique pokemon as a simple fallback? No, better let user see target.
       // We'll count total owned unique pokemon as a generic progress if name hints? No, don't guess.
@@ -2024,7 +2232,7 @@
   function renderGoals() {
     const goals = store.goals || [];
     if (!goals.length) {
-      els.goalsList.innerHTML = '<div class="empty-note">No goals yet. Add a generation, set, or custom goal above to start tracking.</div>';
+      els.goalsList.innerHTML = '<div class="empty-note">No goals yet. Pick a goal type above to start tracking.</div>';
       return;
     }
     els.goalsList.innerHTML = goals.map(goal => {
@@ -2396,29 +2604,34 @@
     const lines = cleaned.split('\n').map(s => s.trim()).filter(Boolean);
     const joined = lines.join(' ');
 
-    // Look for set-number patterns like "sv2a 001/165", "SV4a-123/190", "base1 58/102"
-    const patterns = [
-      /\b([a-zA-Z]{1,5}\d{0,3}[a-zA-Z]?)\s*[- ]\s*(\d{1,3})\s*\/\s*(\d{1,3})\b/,
-      /\b([a-zA-Z]{1,5}\d{0,3}[a-zA-Z]?)\s*[- ]\s*(\d{1,3})\b/,
-      /\b(\d{2,3})\s*\/\s*([A-Z]{1,5}\d{0,3})\b/i,
-    ];
+    // Collect every "code number" candidate instead of trusting the first match.
+    // OCR happily reads ordinary card text ("HP 60", "Basic 20") as a set code,
+    // so candidates are ordered by reliability and checked against the real
+    // set list later (isKnownSetId) before any lookup happens.
+    const candidates = [];
+    const pushCandidate = (setToken, numToken) => {
+      const s = String(setToken || '').toLowerCase();
+      const n = String(numToken || '').trim();
+      if (!s || !n) return;
+      if (!/^[a-z]{1,8}\d{0,3}[a-z]{0,2}$/.test(s)) return;
+      if (candidates.some(c => c.setId === s && c.localId === n)) return;
+      candidates.push({ setId: s, localId: n });
+    };
 
-    let setId = null;
-    let localId = null;
-    for (const pat of patterns) {
-      const m = joined.match(pat);
-      if (m) {
-        // Heuristic: determine which group is setId vs number
-        if (/^\d+$/.test(m[1]) && /[a-zA-Z]/.test(m[2])) {
-          localId = m[1];
-          setId = m[2].toLowerCase();
-        } else {
-          setId = m[1].toLowerCase();
-          localId = m[2];
-        }
-        break;
-      }
+    // Most reliable: a set code right next to a collector number.
+    for (const m of joined.matchAll(/\b([a-zA-Z]{1,5}\d{0,3}[a-zA-Z]?)\s*[- ]\s*(\d{1,3})\s*\/\s*(\d{1,3})\b/g)) pushCandidate(m[1], m[2]);
+    // "58/102 SVI" - only when the code is on the same line as the number;
+    // across lines it just grabs the first word of the next line.
+    for (const line of lines) {
+      const m = line.match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\s*([A-Za-z]{1,5})\b/);
+      if (m) pushCandidate(m[3], m[1]);
     }
+    // Least reliable: any word followed by a number.
+    for (const m of joined.matchAll(/\b([a-zA-Z]{1,5}\d{0,3}[a-zA-Z]?)\s*[- ]\s*(\d{1,3})\b/g)) pushCandidate(m[1], m[2]);
+
+    const first = candidates[0] || null;
+    const setId = first ? first.setId : null;
+    let localId = first ? first.localId : null;
 
     // Fallback: number-only like 002/165 (no set id) - keep as localId hint
     let numberOnly = null;
@@ -2432,23 +2645,28 @@
 
     // Try to find a name-like line (latin letters, reasonable length)
     const banned = /^(hp|stage|basic|evolves|trainer|energy|supporter|item|stadium|ability|attack|weakness|resistance|retreat|illus|illustrator|promo|pokemon|pok.mon|tm|ex|gx|vmax|vstar)$/i;
-    let nameGuess = '';
-    for (const line of lines) {
-      const clean = line.replace(/[^A-Za-z0-9' .\-]/g, ' ').replace(/\s+/g, ' ').trim();
-      if (!clean) continue;
-      if (/\d{2,}\s*\/\s*\d+/.test(clean)) continue; // set number line
-      if (/^[^A-Za-z]*$/.test(clean)) continue;
+    let nameGuess = null;
+    lines.forEach((line, index) => {
+      let clean = line.replace(/[^A-Za-z0-9' .\-]/g, ' ').replace(/\s+/g, ' ').trim();
+      clean = clean.replace(/\bhp\s*\d+\b/ig, '').replace(/\s+/g, ' ').trim();
+      if (!clean) return;
+      if (/\d{2,}\s*\/\s*\d+/.test(clean)) return; // set number line
+      if (/^[^A-Za-z]*$/.test(clean)) return;
+      if (/^(basic|stage\s*\d?|evolves\s+from)\b/i.test(clean)) return;
       const words = clean.split(' ').filter(Boolean);
       const letters = clean.replace(/[^A-Za-z]/g, '');
-      if (letters.length < 3 || letters.length > 24) continue;
-      if (words.length > 4) continue;
-      if (banned.test(clean)) continue;
-      // prefer a line that looks like a name (starts uppercase, mostly letters)
-      const score = ( /^[A-Z]/.test(clean) ? 2 : 0 ) + (words.length <= 2 ? 2 : 0) + Math.min(letters.length, 12) / 12;
+      if (letters.length < 3 || letters.length > 24) return;
+      if (words.length > 4) return;
+      if (banned.test(clean)) return;
+      // Prefer a line that looks like a name (starts uppercase, few digits) and
+      // appears early: the card name sits at the top of a Pokémon card.
+      const digitPenalty = /\d/.test(clean) ? 2 : 0;
+      const positionBonus = Math.max(0, 3 - index * 0.5);
+      const score = ( /^[A-Z]/.test(clean) ? 2 : 0 ) + (words.length <= 2 ? 2 : 0) + Math.min(letters.length, 12) / 12 + positionBonus - digitPenalty;
       if (!nameGuess || score > (nameGuess._score || 0)) nameGuess = { text: clean, _score: score };
-    }
+    });
 
-    return { raw, lines, setId, localId, numberOnly, nameGuess: nameGuess ? nameGuess.text : '' };
+    return { raw, lines, setId, localId, candidates, numberOnly, nameGuess: nameGuess ? nameGuess.text : '' };
   }
 
   function showOcrText(text) {
@@ -2553,7 +2771,14 @@
     const result = await Tesseract.recognize(imgData, lang, {
       logger: m => { if (m.status) setScanStatus(`OCR (${lang}): ${m.status} ${m.progress ? Math.round(m.progress*100)+'%' : ''}`); }
     });
-    return result?.data?.text || '';
+    const data = result?.data;
+    // Drop low-confidence lines: they are mostly glare/background noise that the
+    // set/name heuristics would otherwise treat as text.
+    const lines = Array.isArray(data?.lines) ? data.lines : [];
+    const good = lines.filter(l => (Number(l.confidence) || 0) >= 55);
+    const kept = good.length ? good : lines;
+    if (kept.length) return kept.map(l => String(l.text || '').trim()).filter(Boolean).join('\n');
+    return data?.text || '';
   }
 
   async function runVisualMatchCapture() {
@@ -2793,6 +3018,29 @@
 
   async function handleScanResult({ imgData, text, hints, dbLang }) {
     const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
+
+    // Trust only set codes that actually exist. OCR reads ordinary card text
+    // ("HP 60", "Basic 20", "ba 2a") as set codes, and the old code looked
+    // those up blindly. Walk the candidates in reliability order and keep the
+    // first one that is a real set ID.
+    if (Array.isArray(hints.candidates) && hints.candidates.length) {
+      let chosen = null;
+      for (const c of hints.candidates) {
+        const known = await isKnownSetId(c.setId, dbLang);
+        if (known !== false) { chosen = c; break; }
+      }
+      if (chosen) {
+        hints.setId = chosen.setId;
+        hints.localId = chosen.localId;
+      } else {
+        const bad = hints.candidates[0];
+        hints.setId = null;
+        hints.localId = hints.numberOnly ? hints.numberOnly.localId : null;
+        setScanStatus('Ignored OCR set code "' + bad.setId + '". Using the printed card number instead.');
+        addScanLog({ status: 'info', title: 'Ignored uncertain set code "' + bad.setId + '-' + bad.localId + '"', text: 'That code is not a real set ID. Falling back to the printed card number.', imgData });
+      }
+    }
+
     // If we got a number but no set, use the scan context set
     if (!hints.setId && hints.localId && contextSet) {
       hints.setId = contextSet;
@@ -2999,7 +3247,8 @@
       }
     }
     // Treat as name search
-    els.librarySearchInput.value = raw;
+    setLibraryMode('pokemon');
+    els.libraryQueryInput.value = raw;
     showTab('library');
     runLibrarySearch();
     setScanStatus(`Sent "${raw}" to Library search.`);

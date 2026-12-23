@@ -723,7 +723,7 @@ code {
   align-items: start;
 }
 .panel-grid-library {
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  grid-template-columns: minmax(0, 1fr);
   align-items: start;
 }
 .panel-grid-goals {
@@ -771,6 +771,25 @@ code {
   color: #6a6454;
 }
 .pd-card-body { padding: 16px; }
+
+/* ---- Game rule note (overview) ---- */
+.game-rule-note {
+  margin-top: 14px;
+  padding: 12px 14px;
+  background: #e8f4e6;
+  border: 2px solid #8fb896;
+  border-radius: 6px;
+}
+.game-rule-title {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 10px;
+  color: #1f4a28;
+  margin-bottom: 8px;
+  letter-spacing: 0.5px;
+}
+.game-rule-note p { margin: 0 0 6px; font-size: 14px; line-height: 1.45; color: #24321f; }
+.game-rule-note p:last-child { margin-bottom: 0; }
+.game-rule-note .game-rule-sub { color: #4a5a44; font-size: 13px; }
 
 /* ---- Stat tiles ---- */
 .stat-tiles {
@@ -1268,8 +1287,44 @@ code {
 .mini-btn.danger { background: #f0c8c8; color: #6a2020; }
 .mini-btn:disabled { opacity: 0.5; cursor: default; }
 
+/* ---- Library mode toggle ---- */
+.library-mode-toggle {
+  display: inline-flex;
+  border: 2px solid #2f2a1f;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #d8d2bc;
+  margin-bottom: 10px;
+}
+.mode-btn {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 10px;
+  padding: 10px 16px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: #4a4636;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.mode-btn + .mode-btn { border-left: 2px solid #2f2a1f; }
+.mode-btn:hover { background: #e4dec8; }
+.mode-btn.active {
+  background: #8fd8a0;
+  color: #143a1e;
+  text-shadow: 0 0 6px rgba(120, 255, 150, 0.8);
+  animation: mode-glow 1.8s ease-in-out infinite;
+}
+@keyframes mode-glow {
+  0%, 100% { box-shadow: inset 0 0 6px rgba(180, 255, 190, 0.4), 0 0 6px rgba(120, 255, 150, 0.5); }
+  50% { box-shadow: inset 0 0 12px rgba(180, 255, 190, 0.9), 0 0 16px rgba(120, 255, 150, 1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mode-btn.active { animation: none; box-shadow: 0 0 10px rgba(120, 255, 150, 0.8); }
+}
+
 /* ---- Library search results ---- */
 .library-results { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; max-height: 62vh; overflow-y: auto; overflow-x: hidden; padding-right: 4px; border: 2px solid #c8c4b0; border-radius: 6px; background: #ece8d8; padding: 8px; -webkit-overflow-scrolling: touch; }
+.library-results > * { flex: 0 0 auto; }
 .library-results:empty { display: none; }
 .search-pokemon-group {
   border: 2px solid #b8b4a0;
@@ -1353,7 +1408,6 @@ code {
 }
 
 /* ---- Set browse ---- */
-.set-browse-results { margin-top: 12px; max-height: 50vh; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
 .set-browse-header {
   display: flex; justify-content: space-between; gap: 10px; align-items: center;
   padding: 10px 12px; background: #e4e0cc; border: 2px solid #b8b4a0; border-radius: 4px;
@@ -1363,6 +1417,13 @@ code {
 .set-browse-progress { font-family: 'VT323', monospace; font-size: 20px; color: #4a6a50; }
 
 /* ---- Goals ---- */
+.goal-hint {
+  font-family: 'VT323', monospace;
+  font-size: 17px;
+  color: #6a6454;
+  margin: -2px 0 8px;
+  min-height: 18px;
+}
 .goal-add-row {
   display: flex;
   gap: 10px;

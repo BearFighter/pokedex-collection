@@ -213,6 +213,11 @@
                       <div class="stat-label">SETS TOUCHED</div>
                     </div>
                   </div>
+                  <div class="game-rule-note">
+                    <div class="game-rule-title">FOR THIS GAME: 4 VARIANTS = PLAYABLE</div>
+                    <p>Every distinct ability/attack combination on a card is a separate <strong>variant</strong>. A Pokémon only counts as collected for the game once you own <strong>4 different variants</strong> of it - then it's <strong>PLAYABLE</strong>. The PLAYABLE (4+) and NEAR PLAYABLE counters follow that rule.</p>
+                    <p class="game-rule-sub">Master collecting is separate: UNIQUE PRINTS and the generation bars count every printing you own, regardless of variants.</p>
+                  </div>
                 </div>
               </div>
 
@@ -377,14 +382,19 @@
                 <div class="pd-card-head">
                   <span class="pd-card-head-dot"></span>
                   <h2 class="pd-card-title">POKéMON LIBRARY</h2>
-                  <span class="pd-card-head-sub">search &amp; add cards</span>
+                  <span class="pd-card-head-sub">search, browse &amp; add cards</span>
+                  <button class="pd-btn pd-btn-small pd-btn-dark" id="manualAddOpenBtn" type="button">MANUAL ADD</button>
                 </div>
                 <div class="pd-card-body">
-                  <p class="help-text">Search by Pokémon name to open its variant catalogue. Only unique ability variants are shown (earliest print). Reprints/art variants with the same abilities count as the same variant.</p>
+                  <p class="help-text">Search by Pokémon name, or switch to SETS and load a set to browse every card. Name results show unique ability variants only (earliest print); set browse shows every printing for master-set tracking.</p>
+                  <div class="library-mode-toggle" role="group" aria-label="Search mode">
+                    <button class="mode-btn active" id="libraryModePokemon" type="button" aria-pressed="true">POKéMON</button>
+                    <button class="mode-btn" id="libraryModeSets" type="button" aria-pressed="false">SETS</button>
+                  </div>
                   <div class="toolbar">
                     <div class="toolbar-left toolbar-grow">
-                      <input class="pd-input" id="librarySearchInput" type="search" placeholder="Search Pokémon name (e.g. Pikachu, Eevee)..." />
-                      <button class="pd-btn pd-btn-primary" id="librarySearchBtn" type="button">SEARCH</button>
+                      <input class="pd-input" id="libraryQueryInput" type="search" placeholder="Search Pokémon name (e.g. Pikachu, Eevee)..." />
+                      <button class="pd-btn pd-btn-primary" id="libraryActionBtn" type="button">SEARCH</button>
                     </div>
                     <div class="toolbar-right">
                       <select class="pd-select" id="libraryLangSelect" title="Card language for search results">
@@ -397,17 +407,26 @@
                       </select>
                     </div>
                   </div>
-                  <div class="search-status" id="librarySearchStatus"></div>
+
+                  <div class="search-status" id="libraryStatus"></div>
                   <div class="library-results" id="libraryResults"></div>
                 </div>
               </div>
+            </div>
 
-              <div class="pd-card">
-                <div class="pd-card-head">
-                  <span class="pd-card-head-dot"></span>
-                  <h2 class="pd-card-title">MANUAL ADD / NON-ENGLISH</h2>
+            <!-- Manual add modal -->
+            <div class="pd-modal hidden" id="manualAddModal" aria-hidden="true">
+              <div class="pd-modal-backdrop" id="manualAddBackdrop"></div>
+              <div class="pd-modal-card" role="dialog" aria-modal="true" aria-labelledby="manualAddTitle">
+                <div class="pd-modal-head">
+                  <div class="pd-modal-head-left">
+                    <span class="pd-card-head-dot"></span>
+                    <h2 class="pd-card-title" id="manualAddTitle">MANUAL ADD</h2>
+                    <span class="pd-card-head-sub">set + number</span>
+                  </div>
+                  <button class="pd-btn pd-btn-small pd-btn-dark" id="manualAddCloseBtn" type="button">CLOSE</button>
                 </div>
-                <div class="pd-card-body">
+                <div class="pd-modal-body">
                   <p class="help-text">For Korean/Japanese cards, enter the set ID and card number printed on the card (language doesn't matter). Example: <code>sv2a</code> + <code>001</code>.</p>
                   <div class="manual-add-row">
                     <input class="pd-input" id="manualSetInput" type="text" placeholder="Set ID (e.g. sv2a)" />
@@ -421,22 +440,6 @@
                     <button class="pd-btn pd-btn-primary" id="manualAddBtn" type="button">ADD</button>
                   </div>
                   <div class="search-status" id="manualAddStatus"></div>
-
-                  <div class="divider"></div>
-
-                  <h3 class="detail-section-title">BROWSE BY SET</h3>
-                  <p class="help-text">Load a set to see every card and mark what you own. Great for master set tracking.</p>
-                  <div class="manual-add-row">
-                    <input class="pd-input" id="setBrowseInput" type="text" placeholder="Set ID (e.g. base1, sv2a, swsh1)" />
-                    <select class="pd-select" id="setBrowseLangSelect">
-                      <option value="en">EN</option>
-                      <option value="ko">KO</option>
-                      <option value="ja">JA</option>
-                    </select>
-                    <button class="pd-btn" id="setBrowseBtn" type="button">LOAD SET</button>
-                  </div>
-                  <div class="search-status" id="setBrowseStatus"></div>
-                  <div class="set-browse-results" id="setBrowseResults"></div>
                 </div>
               </div>
             </div>
@@ -452,12 +455,17 @@
                   <span class="pd-card-head-sub">catch &apos;em all, your way</span>
                 </div>
                 <div class="pd-card-body">
-                  <p class="help-text">Track progress toward the goals that matter to you. Generation goals count unique Pokémon owned. Set goals count owned printings in that set.</p>
+                  <p class="help-text">Track progress toward the goals that matter to you - master sets, species collections, language runs, living dex, artist binders or a playable team. The hint under the picker explains what each goal counts.</p>
 
                   <div class="goal-add-row">
                     <select class="pd-select" id="goalTypeSelect">
                       <option value="generation">Generation goal</option>
+                      <option value="livingdex">Living Dex (all species)</option>
                       <option value="set">Set / master set goal</option>
+                      <option value="species">Every card of a Pokémon</option>
+                      <option value="langrun">Every language of a Pokémon</option>
+                      <option value="artist">Artist collection</option>
+                      <option value="team">Playable team (game)</option>
                       <option value="custom">Custom goal</option>
                     </select>
                     <select class="pd-select" id="goalGenSelect">
@@ -472,10 +480,14 @@
                       <option value="9">Gen 9 - Paldea (120)</option>
                     </select>
                     <input class="pd-input hidden" id="goalSetInput" type="text" placeholder="Set ID (e.g. base1)" />
+                    <input class="pd-input hidden" id="goalSpeciesInput" type="text" placeholder="Pokémon name (e.g. Pikachu)" />
+                    <input class="pd-input hidden" id="goalArtistInput" type="text" placeholder="Illustrator (e.g. Mitsuhiro Arita)" />
+                    <input class="pd-input pd-input-small hidden" id="goalTeamTarget" type="number" min="1" value="6" title="How many playable Pokémon the team needs" />
                     <input class="pd-input hidden" id="goalCustomName" type="text" placeholder="Goal name" />
                     <input class="pd-input pd-input-small hidden" id="goalCustomTarget" type="number" min="1" placeholder="Target #" />
                     <button class="pd-btn pd-btn-primary" id="goalAddBtn" type="button">ADD GOAL</button>
                   </div>
+                  <div class="goal-hint" id="goalTypeHint"></div>
                   <div class="search-status" id="goalStatus"></div>
 
                   <div class="goals-list" id="goalsList"></div>
@@ -604,11 +616,11 @@
 
                     <label class="pd-label" for="scanLangSelect">OCR LANGUAGE (FALLBACK)</label>
                     <select class="pd-select" id="scanLangSelect">
-                      <option value="eng">English</option>
+                      <option value="eng" selected>English</option>
                       <option value="kor">Korean</option>
                       <option value="jpn">Japanese</option>
                       <option value="chi_tra">Chinese (Trad)</option>
-                      <option value="eng+kor" selected>English + Korean</option>
+                      <option value="eng+kor">English + Korean</option>
                       <option value="eng+jpn">English + Japanese</option>
                     </select>
 
