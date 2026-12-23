@@ -1,5 +1,7 @@
 ﻿# Handoff — MasterDex
 
+> **Testing requires a push (Damon).** The game and the collection app are tested from their deployed/PWA builds - uncommitted or local-only work cannot be tested. Always commit **and push** changes (this app deploys GitHub Pages from `master`).
+
 ## Where this lives
 - **Local repo:** `F:\Pokemon TCG exploration game\pokedex-collection`
 - **GitHub repo:** https://github.com/BearFighter/pokedex-collection
