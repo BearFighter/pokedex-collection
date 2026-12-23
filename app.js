@@ -721,6 +721,7 @@
     scanLangSelect: $('scanLangSelect'),
     scanApiLangSelect: $('scanApiLangSelect'),
     scanSetContext: $('scanSetContext'),
+    scanCropSelect: $('scanCropSelect'),
     scanStartBtn: $('scanStartBtn'),
     scanCaptureBtn: $('scanCaptureBtn'),
     scanStopBtn: $('scanStopBtn'),
@@ -1806,22 +1807,25 @@
 
   function setScanStatus(msg) { els.scanStatus.textContent = msg || ''; }
 
-  function captureFrame() {
+  function captureFrame(modeOverride) {
     const video = els.scanVideo;
     if (!video || !video.videoWidth) return null;
     const canvas = els.scanCanvas;
     const vw = video.videoWidth;
     const vh = video.videoHeight;
 
+    const mode = modeOverride || (els.scanCropSelect ? els.scanCropSelect.value : 'frame');
     // Crop to the card overlay frame (matches .scan-overlay-frame inset: top 6%, left 8%, right 8%, bottom 6%)
-    const frame = { left: 0.08, top: 0.06, right: 0.08, bottom: 0.06 };
+    const frame = mode === 'full'
+      ? { left: 0, top: 0, right: 0, bottom: 0 }
+      : { left: 0.08, top: 0.06, right: 0.08, bottom: 0.06 };
     const sx = Math.round(vw * frame.left);
     const sy = Math.round(vh * frame.top);
     const sw = Math.round(vw * (1 - frame.left - frame.right));
     const sh = Math.round(vh * (1 - frame.top - frame.bottom));
 
     // Scale up a bit for OCR clarity
-    const scale = Math.max(1, Math.min(2, 1200 / Math.max(sw, sh)));
+    const scale = Math.max(1, Math.min(2.2, 1400 / Math.max(sw, sh)));
     canvas.width = Math.round(sw * scale);
     canvas.height = Math.round(sh * scale);
     const ctx = canvas.getContext('2d');
@@ -1833,7 +1837,7 @@
     try {
       const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const d = img.data;
-      const contrast = 1.15;
+      const contrast = 1.18;
       const intercept = 128 * (1 - contrast);
       for (let i = 0; i < d.length; i += 4) {
         d[i] = Math.min(255, Math.max(0, d[i] * contrast + intercept));
@@ -1876,21 +1880,17 @@
       }
     }
 
-    // Try to find a name-like line (latin letters, reasonable length)
-    let nameGuess = null;
-    for (const line of lines) {
-      // skip lines that are mostly numbers/symbols
-      const letters = (line.match(/[a-zA-Z가-힣ぁ-んァ-ン一-龯]/g) || []).length;
-      const digits = (line.match(/\d/g) || []).length;
-      if (letters >= 3 && letters >= digits && line.length <= 40) {
-        // Avoid common non-name words
-        if (/^(hp|stage|basic|trainer|energy|illus|weakness|resistance|retreat)$/i.test(line)) continue;
-        nameGuess = line;
-        break;
-      }
+    // Fallback: number-only like 002/165 (no set id) - keep as localId hint
+    let numberOnly = null;
+    if (!localId) {
+      const numOnly = joined.match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\b/);
+      if (numOnly) { localId = numOnly[1]; numberOnly = { localId: numOnly[1], total: numOnly[2] }; }
+    } else {
+      const numOnly = joined.match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\b/);
+      if (numOnly) numberOnly = { localId: numOnly[1], total: numOnly[2] };
     }
 
-    return { raw, lines, setId, localId, nameGuess };
+    // Try to find a name-like line (latin letters, reasonable length)    return { raw, lines, setId, localId, nameGuess };
   }
 
   function showOcrText(text) {
@@ -1908,32 +1908,51 @@
 
   async function runScanCapture() {
     if (ui.scanBusy) return;
-    const imgData = captureFrame();
+    const cropMode = (els.scanCropSelect ? els.scanCropSelect.value : 'frame');
+    const imgData = captureFrame(cropMode);
     if (!imgData) { setScanStatus('Camera not ready.'); return; }
     ui.scanBusy = true;
     els.scanCaptureBtn.disabled = true;
     const ocrLang = els.scanLangSelect.value || 'eng';
     const dbLang = els.scanApiLangSelect.value || 'en';
-    setScanStatus(`Scanning (${ocrLang})...`);
+    setScanStatus('Scanning (' + ocrLang + ')...');
     try {
       let text = await recognizeText(imgData, ocrLang);
       let hints = extractCardHints(text);
 
       // If no set+number found and we used a non-latin OCR, try an english pass for the numbers
-      if (!hints.setId && !/eng/.test(ocrLang)) {
+      if (!hints.setId && !hints.localId && !/eng/.test(ocrLang)) {
         setScanStatus('Trying English OCR pass for set/number...');
         try {
           const text2 = await recognizeText(imgData, 'eng');
           const hints2 = extractCardHints(text2);
-          // merge
           if (hints2.setId && hints2.localId) {
             hints = { ...hints, setId: hints2.setId, localId: hints2.localId };
+            text = text + '\n--- eng pass ---\n' + text2;
+          } else if (hints2.localId && !hints.localId) {
+            hints = { ...hints, localId: hints2.localId };
             text = text + '\n--- eng pass ---\n' + text2;
           } else if (!hints.nameGuess && hints2.nameGuess) {
             hints.nameGuess = hints2.nameGuess;
             text = text + '\n--- eng pass ---\n' + text2;
           }
         } catch (e) { console.warn('eng fallback OCR failed', e); }
+      }
+
+      // If still nothing useful and we cropped, retry once with full frame
+      if (!hints.setId && !hints.localId && !hints.nameGuess && cropMode !== 'full') {
+        setScanStatus('Retrying with full frame...');
+        const imgData2 = captureFrame('full');
+        if (imgData2) {
+          const text3 = await recognizeText(imgData2, ocrLang);
+          const hints3 = extractCardHints(text3);
+          if (hints3.setId || hints3.localId || hints3.nameGuess) {
+            text = text + '\n--- full frame ---\n' + text3;
+            hints = { ...hints, ...hints3 };
+          } else {
+            text = text + '\n--- full frame ---\n' + text3;
+          }
+        }
       }
 
       showOcrText(text);
@@ -2017,6 +2036,11 @@
     }
 
     // 1) If we found set+number, try direct resolve (best for non-English cards)
+    if (!hints.setId && hints.localId) {
+      setScanStatus('Found card number ' + hints.localId + ' but no set ID. Set "Set context" (e.g. sv2a) or enter set+number manually.');
+      addScanLog({ status: 'info', title: 'Number found: ' + hints.localId, text: 'No set ID detected. Set a scan context set or type set+number manually.', imgData });
+      // continue to name guess as extra attempt
+    }
     if (hints.setId && hints.localId) {
       setScanStatus('Found ' + hints.setId + '-' + hints.localId + '. Resolving across languages...');
       try {

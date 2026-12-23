@@ -509,6 +509,10 @@
                   <option value="zh-tw">Card DB: Chinese (TW)</option>
                 </select>
                 <input class="pd-input" id="scanSetContext" type="text" placeholder="Set context (e.g. sv2a)" style="max-width:180px;" title="If set, number-only scans resolve in this set" />
+                <select class="pd-select" id="scanCropSelect" title="Capture area">
+                  <option value="frame" selected>Crop: Card frame</option>
+                  <option value="full">Crop: Full frame</option>
+                </select>
                 <button class="pd-btn pd-btn-primary" id="scanStartBtn" type="button">START CAMERA</button>
                 <button class="pd-btn" id="scanCaptureBtn" type="button" disabled>CAPTURE</button>
                 <button class="pd-btn pd-btn-dark" id="scanStopBtn" type="button" disabled>STOP</button>
