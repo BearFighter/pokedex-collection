@@ -4,119 +4,137 @@
 - **Local repo:** `F:\Pokemon TCG exploration game\pokedex-collection`
 - **GitHub repo:** https://github.com/BearFighter/pokedex-collection
 - **GitHub Pages:** https://bearfighter.github.io/pokedex-collection/ (deploys from `master` / root)
-- **Branch:** `master` (pushed, clean at time of handoff)
+- **Branch:** `master` (clean and pushed at time of handoff, latest commit `e1dd41f`)
 
-This was split out from the larger `F:\Pokemon TCG exploration game` workspace (`playtest-app` collection feature) into its own standalone static GitHub Pages app.
+Originally split out of the larger `F:\Pokemon TCG exploration game` workspace (`playtest-app` collection feature) into a standalone static GitHub Pages app.
 
 ## What the app is
-A static Pokémon TCG collection tracker styled like a classic Pokédex (red clamshell). No backend; data is stored in browser `localStorage`.
+A static Pokémon TCG collection tracker styled like a classic Pokédex (red clamshell). No backend; everything is stored in browser `localStorage`. It serves two purposes:
+1. **Master collecting** — track printings, sets, species, languages, artists, living dex.
+2. **A card game** where a Pokémon becomes **PLAYABLE** once you own **4 distinct ability variants** of it (`RULE_TARGETS.playableCards = 4`). A "variant" is one unique attack/ability signature; reprints with identical abilities count as the same variant.
 
 ### Login (client-side gate, as requested)
-- Username: `damon`
-- Password: `warmachinerox`
-- Stored session key: `pokedexSessionV1`
-- Note: this is client-side only (static GitHub Pages constraint), not real security.
+- Username: `damon` / Password: `warmachinerox` (default account)
+- Accounts live in plain text in `app.js` (`ACCOUNTS`), session in `pokedexSessionV1`.
+- This is a client-side gate only, not real security. The collection store is **not per-user** — all accounts on one browser share `pokedexCollectionV1`.
 
-### Main UX / features implemented
-- **Closed Pokédex login screen** that animates open on successful login.
-- **Top-left Pokédex lens is the camera/scanner button** (opens/closes scanner drawer). Also present on closed login shell.
-- Tabs: **Overview**, **Collection**, **Library**, **Goals**.
-- **Overview:** totals (Pokémon owned, total cards, playable, near-playable, unique prints, sets touched), generation breakdown, top sets, priority/near-playable list.
-- **Collection:** owned Pokémon list with filters (all/near/playable/missing) and sorting:
-  - `Evolution chain (A-Z)` (default)
-  - `Pokédex # (no chains)`
-  - `Alphabetical (A-Z)`
-  - Divergent evolution families (e.g. Eevee) are split into separate branch chains (Eevee→Vaporeon separate from Eevee→Umbreon). Root/basic shown as governing category in chain grouping.
-- **Detail panel:** sprite/art, dex/gen/meta, types, playable progress (target 4 cards), evolution chain, mechanical variants, owned printings (+1/-1/remove/add).
-- **Library:** search by Pokémon name (TCGdex, language-selectable), manual add by set+number, browse-by-set with quick add and **ADD ALL UNOWNED**.
-- **Goals:** generation goals (Gen 1–9), set/master-set goals, custom goals with progress; near-playable + set completion panels.
-- **Export/Import JSON** (merge import).
-- **Scanner drawer:** camera start/stop, card-shaped viewport, capture controls docked **below** the viewport.
+### Main UX
+- **Closed Pokédex login screen** that animates open on success.
+- **Top-left Pokédex lens = scanner button** (opens the scanner drawer).
+- Tabs: **Overview**, **Collection**, **Library**, **Goals**; footer has **EXPORT / IMPORT**.
 
-## Data sources / important domain notes
-- **Card data:** TCGdex v2 API `https://api.tcgdex.net/v2/{lang}/...` (languages used: en, ko, ja, zh-tw).
-- **Evolution chains / sprites:** PokeAPI (`https://pokeapi.co/api/v2`) + GitHub sprite URLs. Cached in localStorage (`pokedexEvoCacheV1`).
-- **Collection store:** localStorage key `pokedexCollectionV1`.
-- **Scan log:** localStorage key `pokedexScanLogV1`.
+#### Overview
+- Stat tiles: Pokémon owned, total cards, playable (4+), near playable, unique prints, sets touched.
+- **"FOR THIS GAME: 4 VARIANTS = PLAYABLE"** explainer note under the stats.
+- Generation bars, top sets, priority catch list (closest to playable).
+- `x/4` badges in Collection/priority rows carry tooltips explaining the variant target.
 
-### Korean/Japanese/English gap-filling (user-confirmed)
-- User confirmed: **Korean releases do NOT match English releases; they DO match Japanese releases.**
-- TCGdex KO endpoint exists (~95 sets) but is **incomplete/missing card data for some sets** (example observed: `sv2a` in KO returns 0 cards).
-- Current fallback order in code (`langFallbackOrder`): 
-  - KO preferred: `ko → ja → en → zh-tw`
-  - JA preferred: `ja → ko → en → zh-tw`
-  - EN preferred: `en → ja → ko → zh-tw`
-- Set browse and set+number resolution use these fallbacks to fill KO gaps (so the same physical card can still be identified/added via JA/EN record when KO is missing).
+#### Collection
+- Owned Pokémon groups with filters (all / near playable / playable / missing variants) and sorts (evolution chain A–Z default, Pokédex #, A–Z).
+- Divergent evolution families (e.g. Eevee) split into separate branch chains.
+- **Clicking a row opens the Pokédex entry modal:** art, dex/gen/meta, types, playable progress, evolution chain, mechanical variants, owned printings with **-1 / +1 / REMOVE**, language picker and **ALL CARDS FOR THIS POKÉMON (MISSING & OWNED)** browser.
 
-## Scanner implementation (current)
-Files: `index.html`, `styles.css`, `app.js`.
+#### Library
+- **One shared search bar** with a glowing **POKéMON / SETS** mode toggle; both modes share the same status line and results window.
+  - Pokémon mode: name search via TCGdex, language-selectable; results deduplicated to unique ability variants (earliest print shown), with an "Owned?" checkbox and ADD/ADD +1 per row.
+  - Sets mode: enter a set ID (e.g. `base1`, `sv2a`, `sv01`) to load every card with per-card ADD and **ADD ALL UNOWNED**; header shows `x/y owned`.
+- **MANUAL ADD** button in the card header opens a modal (set ID + number + language) for exact card entry / non-English cards.
 
-### Two identification paths
-1. **Visual match (no OCR) — “CAPTURE & MATCH”** (primary)
-   - Requires **Set context** (set ID).
-   - Loads set card list from TCGdex (with language fallback) and computes perceptual hashes (dHash, horizontal+vertical bits, 9x9 canvas) for card images.
-   - Captures camera frame (cropped to card frame by default), hashes it, ranks set cards by Hamming distance, shows top matches with ADD buttons.
-   - Hash/index cached in-memory (`matchCache`) per `lang|setId`.
-   - Uses TCGdex card images (`.../low.webp`), loaded with `crossOrigin="anonymous"`.
+#### Goals
+Goal types (each has an inline hint in the UI):
+- **Generation goal** — unique species owned in one gen.
+- **Living Dex** — one card per species, target 1025.
+- **Set / master set goal** — owned printings in a set vs its TCGdex total (secrets included).
+- **Every card of a Pokémon** — EN printings owned vs the EN checklist count (fetched at creation).
+- **Every language of a Pokémon** — ≥1 owned card in each of EN/JA/KO/ZH-TW (target 4).
+- **Artist collection** — EN printings by one illustrator vs their EN catalogue count (fetched at creation).
+- **Playable team (game)** — counts PLAYABLE Pokémon toward a team size (default 6).
+- **Custom goal** — manual counter with +1/-1.
+- Goals panel also shows nearly-playable priorities and per-set completion bars.
+- Note: species/artist/set target counts are **snapshots at creation time**; new releases don't update them automatically.
 
-2. **OCR fallback — “OCR ONLY”**
-   - Uses Tesseract.js CDN (`https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js`).
-   - Crop modes: card frame (default) / full frame; auto-retries full frame if cropped pass finds nothing useful.
-   - If OCR lang is non-English, does an extra English OCR pass for set/number.
-   - Extracts set+number hints (regex) and can resolve across language fallbacks; if number-only found and Set context is set, resolves within that set.
-   - Shows “Show last OCR text” panel.
+## Data & storage
+- **Collection store:** `pokedexCollectionV1` — `{ v, updatedAt, displayChoices, printings: { [cardId]: {...} }, goals: [] }`.
+- **Session:** `pokedexSessionV1`. **Evolution cache:** `pokedexEvoCacheV1`. **Scan log:** `pokedexScanLogV1`.
+- Printings are keyed by lang-aware TCGdex card IDs (e.g. `base1-58`, `SV2a-025`).
+- Export/Import is JSON (import merges, keeping max qty).
 
-### Fast workflow for whole sets
-- Set browse loads a set (with fallback) and supports **ADD ALL UNOWNED**.
-- Scanner has **Set context** input; number-only scans/manual entries can resolve in that set.
+## Data sources
+- **Card data:** TCGdex v2 `https://api.tcgdex.net/v2/{lang}/...` (en, ko, ja, zh-tw, fr, de supported in search).
+- **Evolution chains / sprites:** PokeAPI + GitHub sprite URLs.
+- Known TCGdex gaps: KO data is incomplete for some sets (e.g. `sv2a` KO has no cards), so the app falls back KO→JA→EN→ZH-TW (`langFallbackOrder`). Some JP card images 404 (broken thumbnails).
 
-## Known issues / bugs (reported)
-1. **Misidentification on scan (user-reported, unresolved):**
-   - User scanned a **Pikachu** card and the app reported **`AL-48`** (user says this is not on the card anywhere) and failed to recognize it.
-   - Root cause not diagnosed yet. Needs reproduction with:
-     - the actual card/set/number
-     - whether they used CAPTURE & MATCH or OCR ONLY
-     - the Set context value
-     - the “Show last OCR text” output
-     - the top visual matches shown (and distances)
-   - Possible causes to investigate:
-     - Visual match false positive (dHash is simple; can mis-rank similar/full-art/basic cards; no crop/alignment normalization beyond frame crop).
-     - Wrong/empty set context causing match against unintended set.
-     - OCR garbage parsed into a bad ID-like token (`AL-48` format is suspicious / not a normal TCGdex ID like `base1-58` or `sv2a-002`; confirm where `AL-48` came from in logs/UI).
-     - Set/image CORS or missing images causing partial index.
-     - Capture cropping excluding the real card / including background.
+## Scanner
+Opened from the lens button. Works from the live camera **or a photo file (USE A PHOTO)**, which runs the same pipeline on a full-resolution image.
 
-2. **OCR is unreliable** (user feedback). Visual matching was added to reduce reliance on OCR, but visual matching currently depends on a correct set context and is a simple dHash (not robust to glare/angle/crop).
+### Capture
+- Overlay rectangle is mapped to video pixels through the `object-fit: cover` transform (`mapOverlayToVideo`) — the on-screen preview and the captured crop now match. (Previously fixed fractions of the raw frame were used, which on a phone captured a completely different, landscape area.)
+- Capture is upscaled to ~2200px long side, contrast-boosted (×1.18), JPEG 0.96.
+- Camera is asked for its maximum resolution; a **LOW RESOLUTION** warning appears under 1000px wide.
+- **Visual match** (CAPTURE with Set Context): 6×6 RGB art descriptor per set card, ranked against the capture. **OCR** (OCR button / CAPTURE without context): text pipeline below.
 
-3. **TCGdex KO data gaps** for some sets (e.g. sv2a KO has no cards). Mitigated by JA/EN fallback, but this means the stored printing may be the JA/EN record, not a KO-specific record.
+### OCR pipeline
+- Tesseract.js v5 (CDN). **One worker per language, reused** across passes/scans (`getOcrWorker`).
+- Pass 1: full card, PSM 3. Pass 2 (if no plausible set+number): **number band** (bottom 12%), PSM 7. Pass 3: **title band** (top 14%), PSM 7; its name only replaces the full-pass name when the latter is unusable.
+- OCR language selectable (default **English**); OCR lines below confidence 55 are dropped.
 
-4. **No backend / no real auth** (by design for static GitHub Pages). Credentials are in client code.
+### Parsing & routing (`extractCardHints` → `handleScanResult`)
+- Collects all set+number candidates in reliability order; validates them against the real TCGdex set list (`isKnownSetId`, per language) before lookup. Bogus OCR set codes (`ba`, `hp`, `stage`, …) are ignored and the printed number is used.
+- Printed set size (`58/102`) identifies candidate sets by card count (`findSetsByCardTotal`); the number is resolved in each (`resolveNumberAcrossSets`) and the OCR name picks between them.
+- Valid set+number: cross-language lookup → confirm card (never auto-added).
+- Otherwise name search: candidates ranked by mechanic hits (attack/ability names found in the OCR text) then art distance (`rankScanCandidates`), rendered with confirm buttons (`renderCandidateList`).
+- Next band/context/fallbacks keep the scan moving instead of dead-ending.
 
-5. **Visual match CORS risk:** card images loaded from `assets.tcgdex.net` with `crossOrigin="anonymous"`. If CORS fails, hashing fails for those images (errors are caught per-image). Needs verification.
+### Art descriptor
+- `artDescriptorFromImageData`: 6×6 RGB block averages, per-channel mean removed, contrast normalised, int8 (108 values); distance = mean absolute difference over 5 jittered windows.
+- Measured on 200 synthetic degraded captures (blur, brightness, rotation, offset, noise): **100% top-1 vs 72% for the old dHash**, margin 2.64× vs 1.10×. (Matches the methodology/results published by pk-scan, an open-source Expo card scanner.)
+- Visual-match confidence uses the margin over the runner-up, not an absolute distance.
+
+### Known scanner issues
+- Live camera path is **untested in the dev environment** (no camera); it was verified numerically (overlay mapping) and end-to-end with a real card image via USE A PHOTO (Base Set Pikachu resolves to `base1-58` with a single confirm card).
+- Stylised card names still OCR poorly sometimes; the title band can read garbage on some cards.
+- English printed set codes (`SVI`, `PAL`, `OBF`, …) are not TCGdex set IDs, so they fall back to the printed number + Set Context.
+- Name-only scans rank at most the first 8 detail-fetched candidates; the correct printing may be outside that slice if no number was read.
+- Korean cards need the Korean OCR language selected (default is English).
+- No card-rectangle auto-detection yet; the user must align the card in the overlay.
+- Previously reported Pikachu mis-ID (`AL-48`) is addressed by the set validation + band passes, but should be re-tested on a real card.
+
+## Manual add / non-English workflow
+- For KO/JA cards enter set ID + card number (language optional); the resolver tries ID padding variants and language fallbacks.
+- Reverse: `sv2a` + `001` is documented in the UI as the example.
+
+## Testing notes for a new session
+- No test framework. Verification used:
+  - `node --check app.js` for syntax.
+  - A local static server (`node` one-liner) + the in-app browser.
+  - Extracted pure functions run in Node (hint parsing, candidate ranking) and in the page (art descriptor benchmark, band-crop OCR on a real card image).
+  - `USE A PHOTO` with a TCGdex card image through a `DataTransfer` file input to exercise the full OCR pipeline.
+- Browser console noise: `favicon.ico` 404 is expected; a Tesseract "r.slice(...).join" uncaught error appears if an OCR run is interrupted by reload.
+
+## Suggested next steps
+1. **Species-scoped art index** for name-only scans: art-rank all name results (cap ~60 images) before fetching details, instead of only the first 8.
+2. **Card rectangle detection** (simple quad/edge detection in canvas) to auto-align the card, removing the overlay dependency.
+3. **Variant-aware printing model** (reverse holo, 1st edition, promo stamp, language as part of printing identity) for true master/grandmaster sets.
+4. **Grandmaster + promo goals**, and species goals across languages (needs a reliable per-language species name source, e.g. PokeAPI species names).
+5. **Graded/slab/sealed goals** would need new fields (grade, cert, product) — currently out of scope.
+6. **Per-user storage** or explicitly present the app as single-collection; today accounts are cosmetic.
+7. Cache the set list / set metadata in localStorage (currently in-memory per session).
+8. Better KO workflow: explicit "Korean card = Japanese set" mode defaulting the fallback to JA.
+9. OCR: dedicated number-band pass with a digit/letter whitelist.
+10. Add a reminder to export (data is local only and lost if browser data is cleared).
+
+## Code map (`app.js`, single IIFE)
+- Config: `ACCOUNTS`, store keys, `API_BASE`, `GEN_RANGES`, `RULE_TARGETS`.
+- Storage: `loadStore/saveStore`, `ensurePrintingFromDetail`, `addPrintingById`, `setOwned`, `adjustQty`, `removePrinting`.
+- API: `getCardDetail`, `searchCardsByName`, `searchCardsByIllustrator`, `getSet`, `getSetIds`, `isKnownSetId`, `getSetMeta`, `findSetsByCardTotal`, `resolveNumberAcrossSets`.
+- Grouping/render: `buildPokemonGroups`, `renderCollection`, `renderDetail`, `renderDetailAllCards`, `renderPokeRow`.
+- Library: `runLibrarySearch`, `renderLibraryResults`, `renderLibraryCardRow`, `runSetBrowse`, `renderSetBrowseRow`, `runManualAdd`, `setLibraryMode`, `runLibraryAction`.
+- Goals: `bindGoals`, `computeGoalProgress`, `renderGoals`.
+- Scanner: `captureFrame`, `mapOverlayToVideo`, `cropRegionFromDataUrl`, `extractCardHints`, `handleScanResult`, `recognizeText`/`getOcrWorker`, `showLookupCandidate`, `renderCandidateList`, `rankScanCandidates`, visual match (`loadSetForMatching`, `computeSetHashes`, `matchCaptureToSetContext`, `renderScanMatches`, `artDescriptorFromImageData`, `artDescriptorsFromSource`).
 
 ## Files
-- `F:\Pokemon TCG exploration game\pokedex-collection\index.html` — UI structure (login, pokedex shell, tabs, scanner drawer)
-- `F:\Pokemon TCG exploration game\pokedex-collection\styles.css` — Pokédex styling / responsive layout
-- `F:\Pokemon TCG exploration game\pokedex-collection\app.js` — all logic (auth gate, storage, TCGdex/PokeAPI, grouping/sorting, goals, scanner OCR + visual match)
-- `F:\Pokemon TCG exploration game\pokedex-collection\README.md`
-- `F:\Pokemon TCG exploration game\pokedex-collection\.nojekyll`
-
-## Quick code map (`app.js`)
-- Config/constants near top (`LOGIN_USER/PASS`, store keys, API bases, gen ranges).
-- Store: `loadStore/saveStore`, `ensurePrintingFromDetail`, `addPrintingById`.
-- Evo: `fetchEvolutionForDex`, `getEvoDisplay`, `buildEvolutionChainGroups`.
-- Grouping/render: `buildPokemonGroups`, `renderCollection`, `renderDetail`.
-- Library: `runLibrarySearch`, `runManualAdd`, `runSetBrowse`.
-- Goals: `renderGoals/computeGoalProgress`.
-- Scanner: visual match (`dhashFromImageData`, `loadSetForMatching`, `computeSetHashes`, `matchCaptureToSetContext`, `runVisualMatchCapture`) then OCR (`captureFrame`, `extractCardHints`, `runScanCapture`, `handleScanResult`).
-
-## Suggested next steps (for fresh session)
-1. **Reproduce the Pikachu mis-ID** with the user’s exact card photo + set context + mode; capture the OCR text and match list. Confirm where `AL-48` came from.
-2. **Improve identification reliability (non-OCR first):**
-   - Consider stronger in-browser image matching (pHash/aHash combo, ORB-like features are heavy) or serverless/API-based card recognition if acceptable.
-   - Add “confirm match” UX showing larger preview + confidence; never auto-add wrong match.
-   - Allow matching across a small candidate set list (e.g. recent sets / selected language sets) when set context unknown.
-3. **Improve scan cropping/alignment:** add adjustable frame / pinch-zoom / rotate / manual crop; current fixed frame may miss set number or include background.
-4. **Better Korean workflow:** explicit “Korean card (matches Japanese set)” mode that defaults DB/lang fallback to JA and prompts for matching JA set ID.
-5. **Verify CORS on TCGdex images** in browser; if blocked, add fallback (fetch via `https://images.weserv.nl/?url=` or proxy) or use OCR+number-only flow.
-6. **QA pass in browser** (mobile camera + desktop) for scanner permissions, layout, and Pages deploy.
+- `index.html` — UI structure (login, shell, tabs, modals, scanner drawer)
+- `styles.css` — Pokédex styling / responsive layout
+- `app.js` — all logic
+- `README.md` — public-facing description
+- `HANDOFF.md` — this file
