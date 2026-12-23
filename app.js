@@ -208,6 +208,28 @@
     return checked ? false : null;
   }
 
+  // Set Context accepts the TCGdex set id (sv2a) or the set name
+  // ("Paldea Evolved", "151"), because nobody should need to know TCGdex ids
+  // to scan a card. Names come from the same /sets endpoint used elsewhere.
+  async function resolveSetToken(token, dbLang) {
+    const t = String(token || '').trim().toLowerCase();
+    if (!t) return '';
+    if (await isKnownSetId(t, dbLang) === true) return t;
+    let prefixHit = '';
+    for (const lang of langFallbackOrder(dbLang)) {
+      const meta = await getSetMeta(lang);
+      if (!meta) continue;
+      const exact = meta.find(s => s.name && s.name.toLowerCase() === t);
+      if (exact) return exact.id;
+      // "paldea" should work when only one set name starts with it.
+      if (!prefixHit) {
+        const pref = meta.filter(s => s.name && s.name.toLowerCase().startsWith(t));
+        if (pref.length === 1) prefixHit = pref[0].id;
+      }
+    }
+    return prefixHit;
+  }
+
   // Set metadata (id, name, card count) cached per language.
   const setMetaCache = new Map(); // lang -> [{id,name,total}] | null
   async function getSetMeta(lang) {
@@ -218,7 +240,10 @@
       const meta = (Array.isArray(sets) ? sets : []).map(s => ({
         id: String(s.id || '').toLowerCase(),
         name: s.name || '',
-        total: Number(s.cardCount?.total) || Number(s.cardCount?.official) || 0,
+        // The printed total on a card ("062/193") is the official count;
+        // "total" also counts secret rares (Paldea Evolved: 193 vs 279).
+        total: Number(s.cardCount?.total) || 0,
+        official: Number(s.cardCount?.official) || 0,
       })).filter(s => s.id);
       setMetaCache.set(l, meta);
       return meta;
@@ -226,7 +251,8 @@
   }
 
   // The printed total on a card ("58/102" -> 102) identifies sets by their
-  // card count, even when the set code itself is unreadable.
+  // card count, even when the set code itself is unreadable. Check both the
+  // official count (what is printed) and the total (secrets included).
   async function findSetsByCardTotal(total, dbLang) {
     const n = Number(total);
     if (!n) return [];
@@ -235,23 +261,32 @@
       const meta = await getSetMeta(lang);
       if (!meta) continue;
       for (const s of meta) {
-        if (s.total === n && !seen.has(s.id)) seen.set(s.id, { ...s, lang });
+        const officialMatch = s.official === n;
+        if (!officialMatch && s.total !== n) continue;
+        const prev = seen.get(s.id);
+        if (!prev) seen.set(s.id, { ...s, lang, officialMatch });
+        else if (officialMatch && !prev.officialMatch) seen.set(s.id, { ...prev, officialMatch: true });
       }
     }
-    return [...seen.values()];
+    // A printed-total match outranks a total-with-secrets match.
+    return [...seen.values()].sort((a, b) => (b.officialMatch ? 1 : 0) - (a.officialMatch ? 1 : 0));
   }
 
   // Cheap exact-number lookup across a short list of candidate sets.
   async function resolveNumberAcrossSets(sets, localId, dbLang) {
     const found = [];
-    for (const s of sets.slice(0, 4)) {
-      for (const id of cardIdVariants(s.id, localId).slice(0, 3)) {
-        try {
-          const detail = await getCardDetail(id, dbLang);
-          found.push({ detail, id, set: s });
-          break;
-        } catch (_) { /* try next form */ }
+    for (const s of sets.slice(0, 8)) {
+      let hit = null;
+      // The set may not exist in the selected database language; fall back to
+      // the language the set was discovered in.
+      for (const lang of [...new Set([dbLang, s.lang].filter(Boolean))]) {
+        for (const id of cardIdVariants(s.id, localId).slice(0, 3)) {
+          try { hit = { detail: await getCardDetail(id, lang), id, set: s }; break; }
+          catch (_) { /* try next form */ }
+        }
+        if (hit) break;
       }
+      if (hit) found.push(hit);
     }
     return found;
   }
@@ -2554,7 +2589,7 @@
     const statusEl = els.scanMatchStatus;
     const matchesEl = els.scanMatches;
     if (!setId) {
-      if (statusEl) statusEl.textContent = 'Set a Set context (e.g. sv2a) to use visual matching.';
+      if (statusEl) statusEl.textContent = 'Pick a set in Set Context (name or ID) to use visual matching.';
       if (matchesEl) matchesEl.innerHTML = '';
       return null;
     }
@@ -2641,12 +2676,26 @@
     els.scannerDrawer.classList.remove('hidden');
     els.scannerDrawer.setAttribute('aria-hidden', 'false');
     document.body.classList.add('scanner-open');
+    populateSetContextList().catch(() => {});
     if (isMobileLayout()) {
       // Full-screen overlay on phones: start at the top, don't move the page.
       els.scannerDrawer.scrollTop = 0;
     } else {
       els.scannerDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
+  }
+
+  // The Set Context datalist lists real set names, so the field is usable
+  // without knowing TCGdex IDs. Populated lazily per database language.
+  async function populateSetContextList() {
+    const list = document.getElementById('scanSetContextList');
+    if (!list) return;
+    const lang = els.scanApiLangSelect?.value || 'en';
+    if (list.dataset.lang === lang) return;
+    const meta = await getSetMeta(lang);
+    if (!meta) return;
+    list.innerHTML = meta.map(s => `<option value="${esc(s.name)}">${esc(s.id.toUpperCase())}</option>`).join('');
+    list.dataset.lang = lang;
   }
   function closeScanner() {
     stopCamera();
@@ -3000,8 +3049,9 @@
     const worker = await getOcrWorker(lang);
     try {
       await worker.setParameters({
-        // PSM 7 reads a single line (title/number bands); PSM 3 auto-lays out a full card.
-        tessedit_pageseg_mode: opts.singleLine ? '7' : '3',
+        // PSM 7 = single line (title band); PSM 6 = uniform block (the number
+        // band is several stacked lines); PSM 3 = auto layout (full card).
+        tessedit_pageseg_mode: opts.singleLine ? '7' : (opts.block ? '6' : '3'),
         preserve_interword_spaces: '1',
       });
     } catch (_) { /* parameters unsupported - keep defaults */ }
@@ -3024,7 +3074,9 @@
       if (ui.scanStream) setScanStatus('Camera ready. Align the card, then press CAPTURE again.');
       return;
     }
-    const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
+    const contextRaw = String(els.scanSetContext?.value || '').trim();
+    const dbLangForContext = els.scanApiLangSelect?.value || 'en';
+    const contextSet = contextRaw ? await resolveSetToken(contextRaw, dbLangForContext) : '';
     const imgData = captureFrame((els.scanCropSelect ? els.scanCropSelect.value : 'frame'));
     if (!imgData) {
       setScanStatus('Camera not ready yet. Tap START and try again.');
@@ -3033,8 +3085,11 @@
     }
     // Mixed-bulk friendly fallback: no set context => try OCR number/set lookup (confirm before add).
     if (!contextSet) {
+      if (contextRaw) {
+        addScanLog({ status: 'info', title: 'Unknown set context: ' + contextRaw, text: 'That is not a set name or ID TCGdex knows. Scanning by OCR instead (number + name).', imgData });
+      }
       setScanStatus('No set context set. Trying to read the card number/set from the photo (confirm before adding)...');
-      if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'No set context: using OCR to read number/set. For best results, set a Set Context.';
+      if (els.scanMatchStatus) els.scanMatchStatus.textContent = 'No set context: using OCR to read number/set. For best results, pick a set in Set Context.';
       await runScanCapture(imgData);
       return;
     }
@@ -3123,7 +3178,7 @@
         setScanStatus('Reading the number band...');
         try {
           const numberImg = await cropRegionFromDataUrl(imgData, NUMBER_BAND);
-          const numberText = await recognizeText(numberImg, ocrLang, { singleLine: true });
+          const numberText = await recognizeText(numberImg, ocrLang, { block: true });
           const numberHints = extractCardHints(numberText);
           if (numberHints.setId || numberHints.localId) {
             hints = {
@@ -3361,7 +3416,8 @@
   }
 
   async function handleScanResult({ imgData, text, hints, dbLang }) {
-    const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
+    const contextRaw = String(els.scanSetContext?.value || '').trim();
+    const contextSet = contextRaw ? await resolveSetToken(contextRaw, dbLang) : '';
 
     // Trust only set codes that actually exist. OCR reads ordinary card text
     // ("HP 60", "Basic 20", "ba 2a") as set codes, and the old code looked
@@ -3430,8 +3486,8 @@
 
     // 1) Number but no set: ask user (no guessing)
     if (!hints.setId && hints.localId) {
-      setScanStatus('Found card number ' + hints.localId + ' but no set. Type the set ID (e.g. sv2a) in Set Context, or enter "set-number" in Settings.');
-      addScanLog({ status: 'info', title: 'Number found: ' + hints.localId, text: 'No set ID detected. Set Set Context (e.g. sv2a) or type set-number manually, then scan again.', imgData });
+      setScanStatus('Found card number ' + hints.localId + ' but no set. Type the set name or ID in Set Context, or enter "set-number" in Settings.');
+      addScanLog({ status: 'info', title: 'Number found: ' + hints.localId, text: 'No set ID detected. Pick the set in Set Context or type set-number manually, then scan again.', imgData });
       pulseSetContext();
       return;
     }
@@ -3492,7 +3548,7 @@
 
     // 4) Nothing resolved
     addScanLog({ status: 'warn', title: 'Could not identify card', text: hints.raw ? `OCR: ${hints.raw.slice(0, 140)}` : 'No text detected. Try manual set+number.', imgData });
-    setScanStatus('Could not identify card. Best fallback: type set+number (e.g. sv2a-25) in Settings → Manual.');
+    setScanStatus('Could not identify card. Try TYPE SET + NUMBER, or pick the set in SET CONTEXT and scan again.');
   }
 
   async function addScanLog({ status, title, text, imgData, meta }) {
@@ -3570,7 +3626,8 @@
     const raw = String(els.scanManualInput.value || '').trim();
     if (!raw) { setScanStatus('Enter a name or set-number (e.g. sv2a-001).'); return; }
     const dbLang = els.scanApiLangSelect.value || 'en';
-    const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
+    const contextRaw = String(els.scanSetContext?.value || '').trim();
+    const contextSet = contextRaw ? await resolveSetToken(contextRaw, dbLang) : '';
     // Number-only with context set
     const numOnly = raw.match(/^(\d+[a-zA-Z]?)$/);
     if (numOnly && contextSet) {
@@ -3618,6 +3675,11 @@
     els.scanStartBtn.addEventListener('click', () => { if (ui.scanStream) stopCamera(); else startCamera(); });
     els.scanCaptureBtn.addEventListener('click', runVisualMatchCapture);
     if (els.scanOcrBtn) els.scanOcrBtn.addEventListener('click', runScanCapture);
+    if (els.scanApiLangSelect) els.scanApiLangSelect.addEventListener('change', () => {
+      const list = document.getElementById('scanSetContextList');
+      if (list) list.dataset.lang = '';
+      populateSetContextList().catch(() => {});
+    });
     els.scanManualBtn.addEventListener('click', runScanManual);
     els.scanManualInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runScanManual(); });
     if (els.scanPhotoInput) els.scanPhotoInput.addEventListener('change', async (e) => {

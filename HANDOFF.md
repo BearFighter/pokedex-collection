@@ -91,15 +91,16 @@ Opened from the lens button. Works from the live camera **or a photo file (USE A
 - Capture is upscaled to ~2200px long side, contrast-boosted (×1.18), JPEG 0.96.
 - Camera is asked for its maximum resolution; a **LOW RESOLUTION** warning appears under 1000px wide.
 - **Visual match** (CAPTURE with Set Context): 6×6 RGB art descriptor per set card, ranked against the capture. **OCR** (OCR button / CAPTURE without context): text pipeline below.
+- **Set Context** accepts a TCGdex set ID (`sv2a`) or a set name (`151`, `Paldea Evolved`, unique prefix like `paldea`). `resolveSetToken` maps names via the TCGdex `/sets` list; a datalist of set names is populated when the scanner opens.
 
 ### OCR pipeline
 - Tesseract.js v5 (CDN). **One worker per language, reused** across passes/scans (`getOcrWorker`).
-- Pass 1: full card, PSM 3. Pass 2 (if no plausible set+number): **number band** (bottom 12%), PSM 7. Pass 3: **title band** (top 14%), PSM 7; its name only replaces the full-pass name when the latter is unusable.
+- Pass 1: full card, PSM 3. Pass 2 (if no plausible set+number): **number band** (bottom 12%), PSM 6 (block - the band is several stacked lines). Pass 3: **title band** (top 14%), PSM 7; its name only replaces the full-pass name when the latter is unusable.
 - OCR language selectable (default **English**); OCR lines below confidence 55 are dropped.
 
 ### Parsing & routing (`extractCardHints` → `handleScanResult`)
 - Collects all set+number candidates in reliability order; validates them against the real TCGdex set list (`isKnownSetId`, per language) before lookup. Bogus OCR set codes (`ba`, `hp`, `stage`, …) are ignored and the printed number is used.
-- Printed set size (`58/102`) identifies candidate sets by card count (`findSetsByCardTotal`); the number is resolved in each (`resolveNumberAcrossSets`) and the OCR name picks between them.
+- Printed set size (`58/102`) identifies candidate sets by card count (`findSetsByCardTotal`, matching the printed **official** count or the total-with-secrets); the number is resolved in each (`resolveNumberAcrossSets`) and the OCR name picks between them.
 - Valid set+number: cross-language lookup → confirm card (never auto-added).
 - Otherwise name search: candidates ranked by mechanic hits (attack/ability names found in the OCR text) then art distance (`rankScanCandidates`), rendered with confirm buttons (`renderCandidateList`).
 - Next band/context/fallbacks keep the scan moving instead of dead-ending.
@@ -145,7 +146,7 @@ Opened from the lens button. Works from the live camera **or a photo file (USE A
 ## Code map (`app.js`, single IIFE)
 - Config: `ACCOUNTS`, store keys, `API_BASE`, `GEN_RANGES`, `RULE_TARGETS`.
 - Storage: `loadStore/saveStore`, `ensurePrintingFromDetail`, `addPrintingById`, `setOwned`, `adjustQty`, `removePrinting`.
-- API: `getCardDetail`, `searchCardsByName`, `searchCardsByIllustrator`, `getSet`, `getSetIds`, `isKnownSetId`, `getSetMeta`, `findSetsByCardTotal`, `resolveNumberAcrossSets`.
+- API: `getCardDetail`, `searchCardsByName`, `searchCardsByIllustrator`, `getSet`, `getSetIds`, `isKnownSetId`, `resolveSetToken`, `getSetMeta`, `findSetsByCardTotal`, `resolveNumberAcrossSets`.
 - Grouping/render: `buildPokemonGroups`, `renderCollection`, `renderDetail`, `renderDetailAllCards`, `renderPokeRow`.
 - Library: `runLibrarySearch`, `renderLibraryResults`, `renderLibraryCardRow`, `runSetBrowse`, `renderSetBrowseRow`, `runManualAdd`, `setLibraryMode`, `runLibraryAction`.
 - Goals: `bindGoals`, `computeGoalProgress`, `renderGoals`.
