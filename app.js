@@ -826,8 +826,9 @@
     scanStatusBadge: $('scanStatusBadge'),
     scanStatus: $('scanStatus'),
     scanStageReport: $('scanStageReport'),
-    scanMatches: $('scanMatches'),
     scanPhotoInput: $('scanPhotoInput'),
+    scanManualShortcutBtn: $('scanManualShortcutBtn'),
+    scanLogList: $('scanLogList'),
     scanManualShortcutBtn: $('scanManualShortcutBtn'),
     scanLogList: $('scanLogList'),
     scanClearBtn: $('scanClearBtn'),
@@ -840,10 +841,14 @@
     scanManualBtn: $('scanManualBtn'),
     scanIndexStatus: $('scanIndexStatus'),
     scanOcrText: $('scanOcrText'),
-    scanDetailModal: $('scanDetailModal'),
-    scanDetailBackdrop: $('scanDetailBackdrop'),
-    scanDetailCloseBtn: $('scanDetailCloseBtn'),
-    scanDetailBody: $('scanDetailBody'),
+    scanVerifyModal: $('scanVerifyModal'),
+    scanVerifyBackdrop: $('scanVerifyBackdrop'),
+    scanVerifyCloseBtn: $('scanVerifyCloseBtn'),
+    scanVerifyCapture: $('scanVerifyCapture'),
+    scanVerifyList: $('scanVerifyList'),
+    scanVerifySearchInput: $('scanVerifySearchInput'),
+    scanVerifySearchBtn: $('scanVerifySearchBtn'),
+    scanVerifyAddBtn: $('scanVerifyAddBtn'),
 
     // footer
     exportBtn: $('exportBtn'),
@@ -2391,6 +2396,9 @@
     setMeta: null,
     setMetaLoading: null,
     lastResult: null,
+    verifyEntry: null,
+    verifyExtra: [],
+    verifySelected: '',
   };
 
   // ---- small utilities -----------------------------------------------------
@@ -2660,7 +2668,10 @@
       candidates.push({ rect, score, aspect, areaFrac });
     }
     if (!candidates.length) return null;
-    candidates.sort((a, b) => b.score - a.score);
+    // The card is the OUTER boundary: among card-like regions prefer the
+    // largest one, never an inner artwork/text frame that happens to be
+    // portrait-shaped too.
+    candidates.sort((a, b) => b.areaFrac - a.areaFrac || b.score - a.score);
     const best = candidates[0];
     return {
       rect: { cx: best.rect.cx / w, cy: best.rect.cy / h, w: best.rect.w / w, h: best.rect.h / h, angle: best.rect.angle },
@@ -2675,9 +2686,13 @@
   // artwork descriptor and the OCR bands see a straight, centred card.
   function cardCanvasFrom(source, opts = {}) {
     const det = detectCardBox(source);
-    const minArea = Number(opts.minArea) || 0.25;
+    // A real card fills a good share of a framed shot; inner artwork/text
+    // frames that fool the edge detector are typically well under half.
+    const minArea = Number(opts.minArea) || 0.5;
     const cardLike = det && det.aspect > 0.60 && det.aspect < 0.85;
-    if (det && cardLike && det.score > 0.35 && det.areaFrac > minArea) {
+    // If the card already fills the frame there is nothing to gain from a
+    // crop - and a marginal angle estimate would only rotate it slightly.
+    if (det && cardLike && det.score > 0.3 && det.areaFrac > minArea && det.areaFrac < 0.85) {
       const W = source.width, H = source.height;
       const rw = Math.max(8, Math.round(det.rect.w * W));
       const rh = Math.max(8, Math.round(det.rect.h * H));
@@ -3278,48 +3293,29 @@
     els.scanStageReport.innerHTML = rows.join('');
   }
 
-  function renderScanMatches(result) {
-    if (!els.scanMatches) return;
-    if (!result) { els.scanMatches.innerHTML = '<div class="empty-note small">Scan a card to see matches.</div>'; return; }
-    if (!result.ok) {
-      const ranked = result.ranked || [];
-      els.scanMatches.innerHTML = `
-        <div class="scan-fail">
-          <div class="scan-fail-title">NO CONFIDENT MATCH</div>
-          <div class="scan-fail-body">${esc(result.message || 'The scan did not produce a valid card.')}</div>
-          ${ranked.length ? `<div class="scan-fail-sub">Closest guesses (not trusted): ${ranked.slice(0, 4).map(c => `${esc(c.card.name)} ${Math.round(c.total * 100)}%`).join(', ')}</div>` : ''}
-        </div>`;
-      return;
-    }
   // Card thumbnails come in two shapes: catalog entries store an image
-    // prefix (append /low.webp); fetched TCGdex details store a full URL.
-    function scanCardThumb(card) {
-      const img = String(card?.image || '');
-      if (!img) return '';
-      if (/\.(webp|png|jpe?g)$/i.test(img)) return img;
-      return img + '/low.webp';
-    }
+  // prefix (append /low.webp); fetched TCGdex details store a full URL.
+  function scanCardThumb(card) {
+    const img = String(card?.image || '');
+    if (!img) return '';
+    if (/\.(webp|png|jpe?g)$/i.test(img)) return img;
+    return img + '/low.webp';
+  }
 
-    els.scanMatches.innerHTML = result.ranked.map((c, i) => {
-      const card = c.card;
-      const inColl = !!(store.printings[card.id] && isOwnedPrinting(store.printings[card.id]));
-      const thumb = scanCardThumb(card);
-      const setName = card.setName || card.set?.name || '';
-      return `
-        <div class="scan-match-card ${i === 0 ? 'is-best' : ''}">
-          ${thumb ? `<img class="scan-match-img" src="${esc(thumb)}" alt="${esc(card.name)}" loading="lazy" />` : ''}
-          <div class="scan-match-name">${esc(card.name)}</div>
-          <div class="scan-match-sub">${esc(setName)} #${esc(card.localId || '?')}</div>
-          <div class="scan-match-score">${esc(scanEvidenceLine(c))}</div>
-          <div class="scan-match-actions">
-            <button class="mini-btn primary scan-match-add" data-id="${esc(card.id)}">${inColl ? 'ADD +1' : 'ADD'}</button>
-            ${inColl ? '<span class="badge badge-owned">OWNED</span>' : ''}
-          </div>
-        </div>`;
-    }).join('');
-    $$('.scan-match-add', els.scanMatches).forEach(btn => {
-      btn.addEventListener('click', () => scanAddMatch(btn.getAttribute('data-id'), btn));
-    });
+  // A scan candidate reduced to what the feed/verify modal needs later
+  // (the result itself is not kept in memory across scans).
+  function scanCandidateEntry(c, isBest) {
+    const card = c.card || {};
+    return {
+      id: card.id,
+      name: card.name || 'Unknown',
+      setName: card.setName || card.set?.name || '',
+      localId: String(card.localId || ''),
+      image: scanCardThumb(card),
+      evidence: scanEvidenceLine(c),
+      total: Math.round((Number(c.total) || 0) * 100),
+      isBest: !!isBest,
+    };
   }
 
   async function scanAddMatch(id, btn) {
@@ -3344,11 +3340,13 @@
       });
       scanSetStatus(`Added ${p?.name || id} to the collection.`);
       refreshAfterChange();
+      return true;
     } catch (err) {
       console.error(err);
       if (btn) { btn.textContent = 'ERR'; btn.disabled = false; }
       addScanLog({ status: 'warn', title: 'Add failed', text: `Could not add ${id}: ${err.message || err}`, imgData: '' });
       scanSetStatus(`Could not add ${id}: ${err.message || err}`);
+      return false;
     }
   }
 
@@ -3384,54 +3382,143 @@
     }
     els.scanLogList.innerHTML = list.map(e => {
       const status = e.status || 'info';
-      const label = status === 'good' ? 'OK' : status === 'warn' ? 'ERR' : 'INFO';
-      const title = esc(e.title || 'Scan');
+      const label = status === 'good' ? 'OK' : status === 'warn' ? 'MISS' : 'INFO';
+      const cands = Array.isArray(e.meta?.candidates) ? e.meta.candidates : [];
+      const best = cands.find(c => c.isBest) || cands[0] || null;
+      const name = best ? best.name : (e.title || 'Scan');
+      const sub = best
+        ? `${best.setName} #${best.localId}${best.evidence ? ' · ' + best.evidence : ''}`
+        : (e.text || '');
+      const inColl = best && store.printings[best.id] && isOwnedPrinting(store.printings[best.id]);
       return `
-        <button type="button" class="scan-feed-item is-${status}" data-scan-id="${esc(e.id)}" title="${title}">
-          ${e.imgData ? `<img src="${e.imgData}" alt="${title}" loading="lazy" />` : `<div class="scan-feed-error"><div class="scan-feed-error-icon">${status === 'warn' ? '!' : status === 'good' ? '✓' : 'i'}</div><div class="scan-feed-error-label">${label}</div></div>`}
-          <span class="scan-feed-badge">${label}</span>
-        </button>`;
+        <div class="scan-feed-item is-${status}" data-scan-id="${esc(e.id)}">
+          ${e.imgData ? `<img class="scan-feed-thumb" src="${e.imgData}" alt="${esc(name)}" loading="lazy" />` : `<div class="scan-feed-thumb scan-feed-thumb-empty">${label}</div>`}
+          <div class="scan-feed-info">
+            <div class="scan-feed-title-row">
+              <span class="scan-feed-name">${esc(name)}</span>
+              <span class="scan-feed-tag is-${status}">${label}</span>
+              ${inColl ? '<span class="scan-feed-tag is-owned">OWNED</span>' : ''}
+            </div>
+            <div class="scan-feed-sub" title="${esc(sub)}">${esc(sub)}</div>
+            <div class="scan-feed-actions">
+              ${best && status === 'good' ? `<button type="button" class="mini-btn primary" data-scan-add="${esc(best.id)}">ADD${inColl ? ' +1' : ''}</button>` : ''}
+              <button type="button" class="mini-btn" data-scan-verify="${esc(e.id)}">VERIFY</button>
+            </div>
+          </div>
+        </div>`;
     }).join('');
-    $$('[data-scan-id]', els.scanLogList).forEach(btn => {
+    $$('[data-scan-add]', els.scanLogList).forEach(btn => {
+      btn.addEventListener('click', () => scanAddMatch(btn.getAttribute('data-scan-add'), btn));
+    });
+    $$('[data-scan-verify]', els.scanLogList).forEach(btn => {
       btn.addEventListener('click', () => {
-        const entry = list.find(x => x.id === btn.getAttribute('data-scan-id'));
-        if (entry) openScanDetail(entry);
+        const entry = list.find(x => x.id === btn.getAttribute('data-scan-verify'));
+        if (entry) openScanVerify(entry);
       });
     });
   }
 
-  // ---- scan detail modal ----------------------------------------------------------
-  function openScanDetail(entry) {
-    if (!els.scanDetailModal || !els.scanDetailBody) return;
-    const e = entry || {};
-    const meta = e.meta || {};
-    const statusLabel = e.status === 'good' ? 'SUCCESS' : e.status === 'warn' ? 'ERROR / NEEDS REVIEW' : 'INFO';
-    const lines = [
-      `Status: ${statusLabel}`,
-      e.title ? `Title: ${e.title}` : '',
-      e.text ? `Details: ${e.text}` : '',
-      e.ts ? `Time: ${new Date(e.ts).toLocaleString()}` : '',
-    ].filter(Boolean).join('\n');
-    els.scanDetailBody.innerHTML = `
-      <div class="scan-detail-layout">
-        ${e.imgData ? `<img class="scan-detail-shot" src="${e.imgData}" alt="Captured card" />` : `<div class="scan-detail-shot scan-detail-empty">!</div>`}
-        <div>
-          <div class="scan-detail-title">${esc(e.title || 'Scan')}</div>
-          <div class="scan-detail-meta">${esc(lines)}</div>
-          <div class="scan-detail-actions">
-            ${meta.bestId ? `<button class="pd-btn pd-btn-small pd-btn-primary" id="scanDetailAddBest" data-id="${esc(meta.bestId)}">ADD BEST MATCH</button>` : ''}
-          </div>
-        </div>
-      </div>`;
-    const addBtn = document.getElementById('scanDetailAddBest');
-    if (addBtn) addBtn.addEventListener('click', () => scanAddMatch(addBtn.getAttribute('data-id'), addBtn));
-    els.scanDetailModal.classList.remove('hidden');
-    els.scanDetailModal.setAttribute('aria-hidden', 'false');
+  // ---- verify modal ---------------------------------------------------------------
+  // Every feed row can open this: pick the right card from the scan's candidates
+  // (or search the whole database) and add it.
+  function openScanVerify(entry) {
+    scanState.verifyEntry = entry || {};
+    scanState.verifyExtra = [];
+    const cands = Array.isArray(entry?.meta?.candidates) ? entry.meta.candidates : [];
+    scanState.verifySelected = entry?.meta?.bestId || cands[0]?.id || '';
+    if (els.scanVerifySearchInput) els.scanVerifySearchInput.value = '';
+    renderScanVerify();
+    els.scanVerifyModal.classList.remove('hidden');
+    els.scanVerifyModal.setAttribute('aria-hidden', 'false');
   }
-  function closeScanDetail() {
-    if (!els.scanDetailModal) return;
-    els.scanDetailModal.classList.add('hidden');
-    els.scanDetailModal.setAttribute('aria-hidden', 'true');
+  function closeScanVerify() {
+    if (!els.scanVerifyModal) return;
+    els.scanVerifyModal.classList.add('hidden');
+    els.scanVerifyModal.setAttribute('aria-hidden', 'true');
+  }
+  function scanVerifyCandidates() {
+    const base = Array.isArray(scanState.verifyEntry?.meta?.candidates) ? scanState.verifyEntry.meta.candidates : [];
+    const seen = new Set();
+    return [...base, ...(scanState.verifyExtra || [])].filter(c => {
+      if (!c || !c.id || seen.has(c.id)) return false;
+      seen.add(c.id);
+      return true;
+    });
+  }
+  function renderScanVerify() {
+    if (!els.scanVerifyList) return;
+    const entry = scanState.verifyEntry || {};
+    if (els.scanVerifyCapture) {
+      els.scanVerifyCapture.innerHTML = entry.imgData
+        ? `<img src="${entry.imgData}" alt="Captured card" />`
+        : '<div class="scan-verify-noimg">No capture stored</div>';
+    }
+    const cands = scanVerifyCandidates();
+    els.scanVerifyList.innerHTML = cands.length ? cands.map(c => {
+      const checked = c.id === scanState.verifySelected;
+      return `
+        <label class="scan-verify-option ${checked ? 'is-selected' : ''}">
+          <input type="radio" name="scanVerifyPick" value="${esc(c.id)}" ${checked ? 'checked' : ''} />
+          ${c.image ? `<img class="scan-verify-img" src="${esc(c.image)}" alt="${esc(c.name)}" loading="lazy" />` : '<div class="scan-verify-img scan-verify-img-empty">?</div>'}
+          <div class="scan-verify-text">
+            <div class="scan-verify-name">${esc(c.name)}</div>
+            <div class="scan-verify-sub">${esc(c.setName || '')} #${esc(c.localId || '?')} · ${esc(c.evidence || '')}</div>
+          </div>
+          <div class="scan-verify-conf">${Number.isFinite(c.total) ? c.total + '%' : ''}</div>
+        </label>`;
+    }).join('') : '<div class="empty-note small">No candidates for this scan. Search below.</div>';
+    $$('input[name="scanVerifyPick"]', els.scanVerifyList).forEach(input => {
+      input.addEventListener('change', () => {
+        scanState.verifySelected = input.value;
+        renderScanVerify();
+      });
+    });
+    if (els.scanVerifyAddBtn) {
+      els.scanVerifyAddBtn.disabled = !scanState.verifySelected;
+      els.scanVerifyAddBtn.textContent = 'ADD SELECTED';
+    }
+  }
+
+  async function scanVerifySearch() {
+    const raw = String(els.scanVerifySearchInput?.value || '').trim();
+    if (!raw) return;
+    const lang = els.scanApiLangSelect?.value || 'en';
+    if (els.scanVerifySearchBtn) { els.scanVerifySearchBtn.disabled = true; els.scanVerifySearchBtn.textContent = '...'; }
+    try {
+      const extra = [];
+      const setNum = raw.match(/^([a-zA-Z0-9]+)[-\s]+(\d+[a-zA-Z]?)$/);
+      if (setNum) {
+        const setId = setNum[1].toLowerCase(), localId = setNum[2];
+        for (const id of cardIdVariants(setId, localId)) {
+          for (const l of langFallbackOrder(lang)) {
+            try {
+              const card = normalizeCard(await getCardDetail(id, l), l);
+              extra.push({ id: card.id, name: card.name, setName: card.set?.name || '', localId: card.localId, image: scanCardThumb(card), evidence: 'typed number', total: NaN });
+              break;
+            } catch (_) { /* try next */ }
+          }
+          if (extra.length) break;
+        }
+      } else {
+        const results = await searchCardsByName(raw, lang);
+        for (const r of (Array.isArray(results) ? results : []).slice(0, 12)) {
+          try {
+            const card = normalizeCard(await getCardDetail(r.id, lang), lang);
+            extra.push({ id: card.id, name: card.name, setName: card.set?.name || '', localId: card.localId, image: scanCardThumb(card), evidence: 'name search', total: NaN });
+          } catch (_) { /* skip */ }
+        }
+      }
+      scanState.verifyExtra = [...(scanState.verifyExtra || []), ...extra];
+      if (extra.length && !scanState.verifySelected) scanState.verifySelected = extra[0].id;
+      if (!extra.length) scanSetStatus(`Nothing in TCGdex matches "${raw}".`);
+      renderScanVerify();
+      if (els.scanVerifySearchInput) els.scanVerifySearchInput.value = '';
+    } catch (err) {
+      console.error(err);
+      scanSetStatus('Verify search failed: ' + (err.message || err));
+    } finally {
+      if (els.scanVerifySearchBtn) { els.scanVerifySearchBtn.disabled = false; els.scanVerifySearchBtn.textContent = 'SEARCH'; }
+    }
   }
 
   function openScanSettings() {
@@ -3553,39 +3640,36 @@
     scanState.busy = true;
     if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = true;
     try {
-      // Guide captures already contain the card; only trust a detected crop
-      // there when it clearly dominates the frame. Photos have no guide, so a
-      // smaller card region is acceptable.
-      const tightened = cardCanvasFrom(sourceCanvas, { minArea: originLabel === 'photo' ? 0.25 : 0.5 });
+      // Guide captures already contain the card; the detector only tightens
+      // the crop when a card-shaped region clearly dominates the frame.
+      const tightened = cardCanvasFrom(sourceCanvas);
       const cardCanvas = tightened.canvas;
       const quality = analyzeCapture(cardCanvas);
       if (!quality.ok) {
         renderScanReport({ quality });
-        renderScanMatches({ ok: false, kind: 'quality', message: 'The picture is unusable: ' + quality.reasons.join('; ') + '.', ranked: [] });
         scanSetStatus('Scan rejected: ' + quality.reasons.join('; ') + '.', 'bad');
-        await addScanLog({ status: 'warn', title: 'Unusable picture', text: quality.reasons.join('; '), imgData: canvasToDataUrl(cardCanvas, 0.8) });
+        await addScanLog({ status: 'warn', title: 'Unusable picture', text: quality.reasons.join('; '), imgData: canvasToDataUrl(cardCanvas, 0.8), meta: { origin: originLabel || 'camera', candidates: [] } });
         return;
       }
       scanSetStatus('Reading the card... (name → art → text → number)', '');
-      els.scanMatches.innerHTML = '<div class="empty-note small">Working...</div>';
       const result = await scanIdentify(cardCanvas);
       scanState.lastResult = result;
       renderScanReport(result.report);
-      renderScanMatches(result);
       const thumb = canvasToDataUrl(cardCanvas, 0.8);
+      const candidates = (result.ranked || []).map(c => scanCandidateEntry(c, !!(result.best && c.card.id === result.best.card.id)));
       if (result.ok) {
         const best = result.best;
         const twins = result.ranked.filter(c => norm(c.card.name) === norm(best.card.name) && c.art >= best.art - 0.02).length;
         const status = twins > 1
-          ? `Same artwork in ${twins} printings (${best.card.name}). Check the set symbol/number and pick the right one below.`
-          : `Best match: ${best.card.name} - ${best.card.setName} #${best.card.localId} (${Math.round(best.total * 100)}%). Confirm it below.`;
+          ? `Same artwork in ${twins} printings (${best.card.name}). Check the set symbol/number and pick the right one in VERIFY.`
+          : `Best match: ${best.card.name} - ${best.card.setName} #${best.card.localId} (${Math.round(best.total * 100)}%). Confirm it in the feed.`;
         scanSetStatus(status, 'good');
         await addScanLog({
           status: 'good',
           title: `Match: ${best.card.name}`,
           text: `${best.card.setName} #${best.card.localId} (${best.card.id}) - ${scanEvidenceLine(best)}`,
           imgData: thumb,
-          meta: { bestId: best.card.id, origin: originLabel || 'camera' },
+          meta: { bestId: best.card.id, candidates, origin: originLabel || 'camera' },
         });
       } else {
         scanSetStatus(result.message || 'No match.', 'bad');
@@ -3594,13 +3678,13 @@
           title: 'No confident match',
           text: result.message || '',
           imgData: thumb,
-          meta: { origin: originLabel || 'camera' },
+          meta: { candidates, origin: originLabel || 'camera' },
         });
       }
     } catch (err) {
       console.error(err);
       scanSetStatus('Scan failed: ' + (err.message || err), 'bad');
-      renderScanMatches({ ok: false, message: 'Scan failed: ' + (err.message || err), ranked: [] });
+      await addScanLog({ status: 'warn', title: 'Scan failed', text: String(err.message || err), imgData: '', meta: { candidates: [] } });
     } finally {
       scanState.busy = false;
       if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = false;
@@ -3686,12 +3770,18 @@
       for (const id of cardIdVariants(setId, localId)) {
         for (const l of langFallbackOrder(lang)) {
           try {
-            const detail = await getCardDetail(id, l);
-            const card = normalizeCard(detail, l);
-            renderScanMatches({ ok: true, ranked: [{ card, total: 1, name: 0, art: 0, text: 0, number: 1, reasons: ['typed number'] }], best: { card, total: 1 } });
+            const card = normalizeCard(await getCardDetail(id, l), l);
             renderScanReport({ number: { accepted: true, resolved: [{ setId, localId }], raw: raw } });
-            scanSetStatus(`Found ${card.name} (${card.set?.name || setId} #${card.localId}). Confirm below.`);
+            scanSetStatus(`Found ${card.name} (${card.set?.name || setId} #${card.localId}).`);
             if (els.scanManualInput) els.scanManualInput.value = '';
+            openScanVerify({
+              id: 'manual-' + now(),
+              imgData: '',
+              meta: {
+                bestId: card.id,
+                candidates: [{ id: card.id, name: card.name, setName: card.set?.name || '', localId: card.localId, image: scanCardThumb(card), evidence: 'typed number', total: NaN, isBest: true }],
+              },
+            });
             return;
           } catch (_) { /* try next */ }
         }
@@ -3704,14 +3794,17 @@
       const results = await searchCardsByName(raw, lang);
       const list = Array.isArray(results) ? results : [];
       if (!list.length) { scanSetStatus(`No card in TCGdex is named like "${raw}".`, 'bad'); return; }
-      const details = [];
-      for (const r of list.slice(0, 8)) {
-        try { details.push(normalizeCard(await getCardDetail(r.id, lang), lang)); } catch (_) { /* skip */ }
+      const candidates = [];
+      for (const r of list.slice(0, 12)) {
+        try {
+          const card = normalizeCard(await getCardDetail(r.id, lang), lang);
+          candidates.push({ id: card.id, name: card.name, setName: card.set?.name || '', localId: card.localId, image: scanCardThumb(card), evidence: 'name search', total: NaN, isBest: candidates.length === 0 });
+        } catch (_) { /* skip */ }
       }
-      const ranked = details.map(card => ({ card, total: 0.5, name: 1, art: 0, text: 0, number: 0, reasons: ['typed name'] }));
-      renderScanMatches({ ok: true, ranked, best: ranked[0] });
+      if (!candidates.length) { scanSetStatus(`TCGdex knows "${raw}" but no card details could be loaded.`, 'bad'); return; }
       renderScanReport({ name: { raw, accepted: true, best: { name: list[0].name, score: 1 } } });
-      scanSetStatus(`${list.length} cards named like "${raw}". Confirm the right one.`);
+      scanSetStatus(`${list.length} cards named like "${raw}". Pick the right one in VERIFY.`);
+      openScanVerify({ id: 'manual-' + now(), imgData: '', meta: { bestId: candidates[0].id, candidates } });
     } catch (err) {
       scanSetStatus('Name search failed: ' + (err.message || err), 'bad');
     }
@@ -3739,7 +3832,7 @@
     setAutoScan(false);
     stopCamera();
     closeScanSettings();
-    closeScanDetail();
+    closeScanVerify();
     els.scannerDrawer.classList.add('hidden');
     els.scannerDrawer.setAttribute('aria-hidden', 'true');
     document.body.classList.remove('scanner-open');
@@ -3778,8 +3871,16 @@
     els.scanSettingsBtn.addEventListener('click', openScanSettings);
     els.scanSettingsCloseBtn.addEventListener('click', closeScanSettings);
     els.scanSettingsBackdrop.addEventListener('click', closeScanSettings);
-    if (els.scanDetailCloseBtn) els.scanDetailCloseBtn.addEventListener('click', closeScanDetail);
-    if (els.scanDetailBackdrop) els.scanDetailBackdrop.addEventListener('click', closeScanDetail);
+    if (els.scanVerifyCloseBtn) els.scanVerifyCloseBtn.addEventListener('click', closeScanVerify);
+    if (els.scanVerifyBackdrop) els.scanVerifyBackdrop.addEventListener('click', closeScanVerify);
+    if (els.scanVerifySearchBtn) els.scanVerifySearchBtn.addEventListener('click', scanVerifySearch);
+    if (els.scanVerifySearchInput) els.scanVerifySearchInput.addEventListener('keydown', e => { if (e.key === 'Enter') scanVerifySearch(); });
+    if (els.scanVerifyAddBtn) els.scanVerifyAddBtn.addEventListener('click', async () => {
+      const id = scanState.verifySelected;
+      if (!id) return;
+      const ok = await scanAddMatch(id, els.scanVerifyAddBtn);
+      if (ok) closeScanVerify();
+    });
     if (els.scanManualShortcutBtn) els.scanManualShortcutBtn.addEventListener('click', () => {
       openScanSettings();
       setTimeout(() => { try { els.scanManualInput?.focus(); } catch (_) {} }, 60);
@@ -3810,7 +3911,7 @@
 
     document.addEventListener('keydown', e => {
       if (e.key !== 'Escape') return;
-      if (els.scanDetailModal && !els.scanDetailModal.classList.contains('hidden')) { closeScanDetail(); return; }
+      if (els.scanVerifyModal && !els.scanVerifyModal.classList.contains('hidden')) { closeScanVerify(); return; }
       if (els.scanSettingsModal && !els.scanSettingsModal.classList.contains('hidden')) { closeScanSettings(); return; }
       if (els.detailModal && !els.detailModal.classList.contains('hidden')) { closeDetailModal(); return; }
       if (els.scannerDrawer && !els.scannerDrawer.classList.contains('hidden')) { closeScanner(); return; }

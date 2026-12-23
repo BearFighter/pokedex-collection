@@ -586,16 +586,6 @@
                     <div class="scan-stage-report" id="scanStageReport"></div>
                   </div>
 
-                  <div class="scan-matches-block">
-                    <div class="scan-matches-head">
-                      <span class="scan-feed-title">MATCHES</span>
-                      <span class="scan-matches-hint">Confirm the right card to add it</span>
-                    </div>
-                    <div class="scan-matches" id="scanMatches">
-                      <div class="empty-note small">Scan a card to see matches.</div>
-                    </div>
-                  </div>
-
                   <div class="scan-shortcut-row">
                     <label class="pd-btn pd-btn-small scan-photo-btn" title="Scan a full-resolution photo instead of the live camera">
                       USE A PHOTO
@@ -660,16 +650,24 @@
                 </div>
               </div>
 
-              <!-- Scan detail modal (opened by clicking a feed item) -->
-              <div class="scan-modal hidden" id="scanDetailModal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="scanDetailTitle">
-                <div class="scan-modal-backdrop" id="scanDetailBackdrop"></div>
+              <!-- Verify modal (opened from a scan feed row) -->
+              <div class="scan-modal hidden" id="scanVerifyModal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="scanVerifyTitle">
+                <div class="scan-modal-backdrop" id="scanVerifyBackdrop"></div>
                 <div class="scan-modal-card scan-modal-card-wide">
                   <div class="scan-modal-head">
-                    <div class="scan-modal-title" id="scanDetailTitle">SCAN DETAILS</div>
-                    <button class="pd-btn pd-btn-small pd-btn-dark" id="scanDetailCloseBtn" type="button">CLOSE</button>
+                    <div class="scan-modal-title" id="scanVerifyTitle">VERIFY CARD</div>
+                    <button class="pd-btn pd-btn-small pd-btn-dark" id="scanVerifyCloseBtn" type="button">CLOSE</button>
                   </div>
-                  <div class="scan-modal-body" id="scanDetailBody">
-                    <div class="empty-note">No scan selected.</div>
+                  <div class="scan-modal-body">
+                    <div class="scan-verify-capture" id="scanVerifyCapture"></div>
+                    <div class="scan-verify-list" id="scanVerifyList"></div>
+                    <div class="scan-verify-search">
+                      <input class="pd-input" id="scanVerifySearchInput" type="text" placeholder="Search any card by name or set-number (e.g. sv2a-001)" autocomplete="off" />
+                      <button class="pd-btn" id="scanVerifySearchBtn" type="button">SEARCH</button>
+                    </div>
+                    <div class="scan-verify-actions">
+                      <button class="pd-btn pd-btn-primary" id="scanVerifyAddBtn" type="button" disabled>ADD SELECTED</button>
+                    </div>
                   </div>
                 </div>
               </div>
