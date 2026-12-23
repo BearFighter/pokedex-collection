@@ -193,6 +193,54 @@
     return checked ? false : null;
   }
 
+  // Set metadata (id, name, card count) cached per language.
+  const setMetaCache = new Map(); // lang -> [{id,name,total}] | null
+  async function getSetMeta(lang) {
+    const l = String(lang || 'en').toLowerCase();
+    if (setMetaCache.has(l)) return setMetaCache.get(l);
+    try {
+      const sets = await fetchJson(`${API_BASE}/${encodeURIComponent(l)}/sets`);
+      const meta = (Array.isArray(sets) ? sets : []).map(s => ({
+        id: String(s.id || '').toLowerCase(),
+        name: s.name || '',
+        total: Number(s.cardCount?.total) || Number(s.cardCount?.official) || 0,
+      })).filter(s => s.id);
+      setMetaCache.set(l, meta);
+      return meta;
+    } catch { setMetaCache.set(l, null); return null; }
+  }
+
+  // The printed total on a card ("58/102" -> 102) identifies sets by their
+  // card count, even when the set code itself is unreadable.
+  async function findSetsByCardTotal(total, dbLang) {
+    const n = Number(total);
+    if (!n) return [];
+    const seen = new Map();
+    for (const lang of langFallbackOrder(dbLang)) {
+      const meta = await getSetMeta(lang);
+      if (!meta) continue;
+      for (const s of meta) {
+        if (s.total === n && !seen.has(s.id)) seen.set(s.id, { ...s, lang });
+      }
+    }
+    return [...seen.values()];
+  }
+
+  // Cheap exact-number lookup across a short list of candidate sets.
+  async function resolveNumberAcrossSets(sets, localId, dbLang) {
+    const found = [];
+    for (const s of sets.slice(0, 4)) {
+      for (const id of cardIdVariants(s.id, localId).slice(0, 3)) {
+        try {
+          const detail = await getCardDetail(id, dbLang);
+          found.push({ detail, id, set: s });
+          break;
+        } catch (_) { /* try next form */ }
+      }
+    }
+    return found;
+  }
+
   // -------------------- CARD NORMALIZATION / GROUPING --------------------
   function pokemonKey(card) {
     const dex = dexNum(card);
@@ -2286,66 +2334,96 @@
   }
 
   // -------------------- VISUAL MATCH (no OCR) --------------------
-  const matchCache = new Map(); // key: lang|setId -> { cards: [{id,localId,name,image,hash}] }
+  // Art descriptor: 6x6 RGB block averages with the per-channel mean removed,
+  // contrast normalised and quantised to int8 (108 values). Compared by mean
+  // absolute difference. Measured far more robust to framing/lighting than
+  // dHash-style bit hashes, which collapse on badly-framed captures.
+  const matchCache = new Map(); // key: lang|setId -> { cards: [{id,localId,name,image,desc}] }
+  const ART_WINDOWS = [
+    [0.06, 0.06], // centre
+    [0.00, 0.06], // shifted left
+    [0.12, 0.06], // shifted right
+    [0.06, 0.00], // shifted up
+    [0.06, 0.12], // shifted down
+  ];
+  const ART_WINDOW_SIZE = 0.88;
 
-  function dhashFromImageData(imgData, w, h) {
-    // dHash: resize to 9x8 grayscale, compare adjacent horizontal pixels => 64-bit as hex
-    // imgData is RGBA from a canvas of size w x h (we expect 9x8)
-    let bits = '';
+  function artDescriptorFromImageData(imgData, w, h) {
+    const grid = 6;
+    const sums = new Float64Array(grid * grid * 3);
+    const counts = new Float64Array(grid * grid);
     for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w - 1; x++) {
-        const i1 = (y * w + x) * 4;
-        const i2 = (y * w + (x + 1)) * 4;
-        const g1 = imgData.data[i1] * 0.299 + imgData.data[i1+1] * 0.587 + imgData.data[i1+2] * 0.114;
-        const g2 = imgData.data[i2] * 0.299 + imgData.data[i2+1] * 0.587 + imgData.data[i2+2] * 0.114;
-        bits += g1 > g2 ? '1' : '0';
+      const gy = Math.min(grid - 1, Math.floor(y * grid / h));
+      for (let x = 0; x < w; x++) {
+        const gx = Math.min(grid - 1, Math.floor(x * grid / w));
+        const i = (y * w + x) * 4;
+        const b = gy * grid + gx;
+        sums[b * 3] += imgData.data[i];
+        sums[b * 3 + 1] += imgData.data[i + 1];
+        sums[b * 3 + 2] += imgData.data[i + 2];
+        counts[b]++;
       }
     }
-    // also vertical hash for better discrimination
-    let bitsV = '';
-    for (let y = 0; y < h - 1; y++) {
-      for (let x = 0; x < w - 1; x++) {
-        const i1 = (y * w + x) * 4;
-        const i2 = ((y + 1) * w + x) * 4;
-        const g1 = imgData.data[i1] * 0.299 + imgData.data[i1+1] * 0.587 + imgData.data[i1+2] * 0.114;
-        const g2 = imgData.data[i2] * 0.299 + imgData.data[i2+1] * 0.587 + imgData.data[i2+2] * 0.114;
-        bitsV += g1 > g2 ? '1' : '0';
+    const blocks = grid * grid;
+    const vals = new Float64Array(blocks * 3);
+    for (let b = 0; b < blocks; b++) {
+      const n = Math.max(1, counts[b]);
+      vals[b * 3] = sums[b * 3] / n;
+      vals[b * 3 + 1] = sums[b * 3 + 1] / n;
+      vals[b * 3 + 2] = sums[b * 3 + 2] / n;
+    }
+    // remove per-channel mean
+    const means = [0, 0, 0];
+    for (let b = 0; b < blocks; b++) {
+      means[0] += vals[b * 3]; means[1] += vals[b * 3 + 1]; means[2] += vals[b * 3 + 2];
+    }
+    means[0] /= blocks; means[1] /= blocks; means[2] /= blocks;
+    let maxAbs = 0;
+    for (let b = 0; b < blocks; b++) {
+      for (let c = 0; c < 3; c++) {
+        vals[b * 3 + c] -= means[c];
+        maxAbs = Math.max(maxAbs, Math.abs(vals[b * 3 + c]));
       }
     }
-    const toHex = (bin) => {
-      let out = '';
-      for (let i = 0; i < bin.length; i += 4) out += parseInt(bin.slice(i, i + 4).padEnd(4,'0'), 2).toString(16);
-      return out;
-    };
-    return toHex(bits) + ':' + toHex(bitsV);
+    // contrast normalise and quantise
+    const out = new Int8Array(blocks * 3);
+    const scale = maxAbs > 0 ? 127 / maxAbs : 0;
+    for (let i = 0; i < vals.length; i++) out[i] = Math.max(-127, Math.min(127, Math.round(vals[i] * scale)));
+    return out;
   }
 
-  function hashFromCanvasSource(source, sw, sh) {
-    const w = 9, h = 9;
+  function artDescriptorsFromSource(source, sw, sh) {
+    const size = 48;
     const c = document.createElement('canvas');
-    c.width = w; c.height = h;
+    c.width = size; c.height = size;
     const ctx = c.getContext('2d');
-    ctx.drawImage(source, 0, 0, sw, sh, 0, 0, w, h);
-    const data = ctx.getImageData(0, 0, w, h);
-    return dhashFromImageData(data, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, sw, sh, 0, 0, size, size);
+    const full = ctx.getImageData(0, 0, size, size);
+    const ws = Math.round(size * ART_WINDOW_SIZE);
+    return ART_WINDOWS.map(([fx, fy]) => {
+      const sx = Math.min(size - ws, Math.round(size * fx));
+      const sy = Math.min(size - ws, Math.round(size * fy));
+      if (sx === 0 && sy === 0 && ws === size) return artDescriptorFromImageData(full, size, size);
+      const win = ctx.getImageData(sx, sy, ws, ws);
+      return artDescriptorFromImageData(win, ws, ws);
+    });
   }
 
-  function hammingHex(a, b) {
-    if (!a || !b) return 999;
-    const [a1,a2] = String(a).split(':');
-    const [b1,b2] = String(b).split(':');
-    const dist = (x,y) => {
-      let d = 0;
-      const len = Math.max((x||'').length, (y||'').length);
-      for (let i = 0; i < len; i++) {
-        const nx = parseInt((x||'')[i] || '0', 16);
-        const ny = parseInt((y||'')[i] || '0', 16);
-        let v = nx ^ ny;
-        while (v) { d += v & 1; v >>= 1; }
-      }
-      return d;
-    };
-    return dist(a1,b1) + dist(a2,b2);
+  function artDistance(a, b) {
+    if (!a || !b || a.length !== b.length) return Infinity;
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+    return sum / a.length;
+  }
+
+  // Capture has several jittered windows; a reference has one. Keep the best.
+  function artDistanceMin(captureDescs, refDesc) {
+    if (!Array.isArray(captureDescs) || !captureDescs.length) return Infinity;
+    let best = Infinity;
+    for (const d of captureDescs) best = Math.min(best, artDistance(d, refDesc));
+    return best;
   }
 
   function loadImage(url) {
@@ -2381,7 +2459,7 @@
     // Build card list with image URLs
     entry.cards = cards.map(c => {
       const img = c.image ? (c.image + '/low.webp') : '';
-      return { id: c.id, localId: c.localId || '', name: c.name || '', image: img, hash: null };
+      return { id: c.id, localId: c.localId || '', name: c.name || '', image: img, desc: null };
     }).filter(c => c.image);
 
     return entry;
@@ -2392,17 +2470,17 @@
     const total = entry.cards.length;
     let done = 0;
     await mapLimit(entry.cards, 4, async (card) => {
-      if (card.hash) { done++; return; }
+      if (card.desc) { done++; return; }
       try {
         const img = await loadImage(card.image);
-        card.hash = hashFromCanvasSource(img, img.naturalWidth, img.naturalHeight);
+        card.desc = artDescriptorsFromSource(img, img.naturalWidth, img.naturalHeight)[0];
       } catch (e) {
-        card.hash = null;
+        card.desc = null;
       }
       done++;
       if (onProgress) onProgress(done, total);
     });
-    entry.ready = entry.cards.some(c => c.hash);
+    entry.ready = entry.cards.some(c => c.desc);
     return entry;
   }
 
@@ -2421,18 +2499,18 @@
       if (statusEl) statusEl.textContent = 'Indexing ' + entry.name + ': ' + done + '/' + total;
     });
 
-    const hashedCount = entry.cards.filter(c => c.hash).length;
+    const hashedCount = entry.cards.filter(c => c.desc).length;
     if (!hashedCount) {
       throw new Error('Could not read set card images (possible image/CORS issue). Try OCR/manual number instead.');
     }
 
-    // hash captured image
+    // describe captured image (jittered windows)
     const capImg = await loadImage(imgDataUrl);
-    const capHash = hashFromCanvasSource(capImg, capImg.naturalWidth, capImg.naturalHeight);
+    const capDescs = artDescriptorsFromSource(capImg, capImg.naturalWidth, capImg.naturalHeight);
 
     const ranked = entry.cards
-      .filter(c => c.hash)
-      .map(c => ({ ...c, dist: hammingHex(capHash, c.hash) }))
+      .filter(c => c.desc)
+      .map(c => ({ ...c, dist: Math.round(artDistanceMin(capDescs, c.desc) * 10) / 10 }))
       .sort((a,b) => a.dist - b.dist)
       .slice(0, 6);
 
@@ -2448,8 +2526,12 @@
       el.innerHTML = '<div class="empty-note">No matches.</div>';
       return;
     }
-    const bestDist = matches[0] ? matches[0].dist : 999;
-    const uncertain = bestDist > 28;
+    // Confidence comes from the margin over the runner-up, not the absolute
+    // distance: correct picks separate cleanly, wrong ones barely do.
+    const bestDist = matches[0] ? matches[0].dist : Infinity;
+    const secondDist = matches[1] ? matches[1].dist : Infinity;
+    const margin = Number.isFinite(secondDist) && bestDist > 0 ? secondDist / bestDist : Infinity;
+    const uncertain = margin < 1.2;
     el.innerHTML = (uncertain ? '<div class="empty-note small" style="grid-column:1/-1;color:#8a4a10;">Low confidence match. Check the card/set before adding.</div>' : '') + matches.map((m, i) => {
       const inColl = !!(store.printings[m.id] && isOwnedPrinting(store.printings[m.id]));
       return `
@@ -2597,6 +2679,27 @@
 
     return canvas.toDataURL('image/jpeg', 0.96);
   }
+
+  // Crop a region (fractions of width/height) out of an already-captured image.
+  async function cropRegionFromDataUrl(dataUrl, rel) {
+    const img = await loadImage(dataUrl);
+    const iw = img.naturalWidth;
+    const ih = img.naturalHeight;
+    const sx = Math.round(iw * rel.left);
+    const sy = Math.round(ih * rel.top);
+    const sw = Math.max(1, Math.round(iw * (1 - rel.left - rel.right)));
+    const sh = Math.max(1, Math.round(ih * (1 - rel.top - rel.bottom)));
+    const c = document.createElement('canvas');
+    c.width = sw; c.height = sh;
+    c.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+    return c.toDataURL('image/jpeg', 0.96);
+  }
+
+  // The name sits at the top of a Pokémon card and the set/number line at the
+  // bottom; OCRing those bands separately reads them far more reliably than
+  // the whole card in one pass.
+  const TITLE_BAND = { left: 0.02, top: 0.01, right: 0.02, bottom: 0.85 };
+  const NUMBER_BAND = { left: 0.02, top: 0.88, right: 0.02, bottom: 0.005 };
 
   function extractCardHints(text) {
     const raw = String(text || '');
@@ -2878,6 +2981,41 @@
         } catch (e) { console.warn('eng fallback OCR failed', e); }
       }
 
+      // Second pass on the number band: the set/number line is tiny and is the
+      // first thing OCR loses. Only run when the full pass did not produce a
+      // plausible set+number.
+      const bestSet = hints.candidates?.[0]?.setId;
+      const plausibleSet = bestSet ? await isKnownSetId(bestSet, dbLang) !== false : false;
+      if ((!plausibleSet || !hints.localId) && cropMode !== 'full') {
+        setScanStatus('Reading the number band...');
+        try {
+          const numberImg = await cropRegionFromDataUrl(imgData, NUMBER_BAND);
+          const numberText = await recognizeText(numberImg, ocrLang);
+          const numberHints = extractCardHints(numberText);
+          if (numberHints.setId || numberHints.localId) {
+            hints = {
+              ...hints,
+              setId: numberHints.setId || hints.setId,
+              localId: numberHints.localId || hints.localId,
+              candidates: [...(numberHints.candidates || []), ...(hints.candidates || [])],
+              numberOnly: numberHints.numberOnly || hints.numberOnly,
+            };
+            text = text + '\n--- number band ---\n' + numberText;
+          }
+        } catch (e) { console.warn('number band OCR failed', e); }
+      }
+
+      // Title band: only when no name was read from the full card.
+      if (!hints.nameGuess) {
+        try {
+          const titleImg = await cropRegionFromDataUrl(imgData, TITLE_BAND);
+          const titleText = await recognizeText(titleImg, ocrLang);
+          const titleHints = extractCardHints(titleText);
+          if (titleHints.nameGuess) hints.nameGuess = titleHints.nameGuess;
+          text = text + '\n--- title band ---\n' + titleText;
+        } catch (e) { console.warn('title band OCR failed', e); }
+      }
+
       // If still nothing useful and we cropped, retry once with full frame
       if (!hints.setId && !hints.localId && !hints.nameGuess && cropMode !== 'full') {
         setScanStatus('Retrying with full frame...');
@@ -3016,6 +3154,78 @@
     return /^[a-z]{1,5}[0-9]{0,3}[a-z]{0,2}$/.test(v);
   }
 
+  // Rank name-search candidates by what the OCR actually read: attack/ability
+  // names that appear in the text, then artwork similarity to the capture.
+  async function rankScanCandidates(cards, ocrText, imgData) {
+    const textKey = norm(ocrText);
+    let captureDescs = null;
+    if (imgData) {
+      try {
+        const cap = await loadImage(imgData);
+        captureDescs = artDescriptorsFromSource(cap, cap.naturalWidth, cap.naturalHeight);
+      } catch (_) { /* no art ranking */ }
+    }
+    const out = [];
+    for (const card of cards) {
+      const mechNames = [
+        ...(card.abilities || []).map(a => a.name),
+        ...(card.attacks || []).map(a => a.name),
+      ].map(norm).filter(n => n.length >= 4);
+      const mechHits = mechNames.filter(n => textKey.includes(n)).length;
+      let art = null;
+      if (captureDescs && card.image) {
+        try {
+          const url = String(card.image).replace('/high.webp', '/low.webp');
+          const im = await loadImage(url);
+          const d = artDescriptorsFromSource(im, im.naturalWidth, im.naturalHeight)[0];
+          art = artDistanceMin(captureDescs, d);
+        } catch (_) { /* image/CORS issue - keep mechanics only */ }
+      }
+      out.push({ card, mechHits, art });
+    }
+    out.sort((a, b) => (b.mechHits - a.mechHits)
+      || ((a.art ?? Infinity) - (b.art ?? Infinity))
+      || String(a.card.set?.releaseDate || '').localeCompare(String(b.card.set?.releaseDate || '')));
+    return out.map(o => ({
+      card: o.card,
+      reason: [
+        o.mechHits ? `${o.mechHits} mechanic hit${o.mechHits === 1 ? '' : 's'}` : '',
+        Number.isFinite(o.art) ? `art ${Math.round(o.art * 10) / 10}` : '',
+      ].filter(Boolean).join(' • ') || 'name match',
+    }));
+  }
+
+  // Shared candidate grid (name matches, number matches) with confirm-to-add.
+  function renderCandidateList(cards, lang, label, reasonById = {}) {
+    if (!els.scanMatches || !cards.length) return;
+    els.scanMatches.innerHTML = cards.map((card, i) => {
+      const inColl = !!(store.printings[card.id] && isOwnedPrinting(store.printings[card.id]));
+      const img = cardImage(card);
+      return `
+        <div class="scan-match-card ${i === 0 ? 'is-best' : ''}">
+          ${img ? `<img class="scan-match-img" src="${esc(img)}" alt="${esc(card.name)}" loading="lazy" />` : ''}
+          <div class="scan-match-name">${esc(card.name || 'Unknown')}</div>
+          <div class="scan-match-sub">${esc(card.set?.name || '')} #${esc(card.localId || '?')}</div>
+          <div class="scan-match-score">${esc(reasonById[card.id] || label || 'match')}</div>
+          <div class="scan-match-actions">
+            <button class="mini-btn primary scan-name-add" data-id="${esc(card.id)}" data-lang="${esc(lang)}">${inColl ? 'ADD +1' : 'ADD'}</button>
+          </div>
+        </div>`;
+    }).join('');
+    $$('.scan-name-add', els.scanMatches).forEach(btn => btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-id');
+      const l = btn.getAttribute('data-lang') || lang;
+      btn.disabled = true;
+      btn.textContent = '...';
+      try {
+        const p = await addPrintingById(id, l, 'scan-name-confirmed');
+        btn.textContent = 'ADDED';
+        addScanLog({ status: 'good', title: 'Added: ' + (p?.name || id), text: `${p?.set?.name || ''} #${p?.localId || ''} (${l.toUpperCase()})`, imgData: p?.image || '' });
+        refreshAfterChange();
+      } catch (err) { console.error(err); btn.textContent = 'ERR'; btn.disabled = false; }
+    }));
+  }
+
   async function handleScanResult({ imgData, text, hints, dbLang }) {
     const contextSet = String(els.scanSetContext?.value || '').trim().toLowerCase();
 
@@ -3038,6 +3248,39 @@
         hints.localId = hints.numberOnly ? hints.numberOnly.localId : null;
         setScanStatus('Ignored OCR set code "' + bad.setId + '". Using the printed card number instead.');
         addScanLog({ status: 'info', title: 'Ignored uncertain set code "' + bad.setId + '-' + bad.localId + '"', text: 'That code is not a real set ID. Falling back to the printed card number.', imgData });
+      }
+    }
+
+    // Printed set size ("58/102") identifies the set when the set code is unreadable.
+    if (!hints.setId && hints.numberOnly && hints.numberOnly.total) {
+      const byTotal = await findSetsByCardTotal(hints.numberOnly.total, dbLang);
+      if (byTotal.length === 1) {
+        hints.setId = byTotal[0].id;
+        hints.localId = hints.numberOnly.localId;
+        addScanLog({ status: 'info', title: 'Set from card count: ' + byTotal[0].name, text: `The printed total (${hints.numberOnly.total}) matches set ${byTotal[0].id}. Confirm the card before adding.`, imgData });
+      } else if (byTotal.length > 1) {
+        const resolved = await resolveNumberAcrossSets(byTotal, hints.numberOnly.localId, dbLang);
+        // If the card name was readable, prefer the set whose card has that name.
+        const guessKey = norm(hints.nameGuess).split(' ')[0] || '';
+        const named = guessKey.length >= 3
+          ? resolved.filter(r => norm(r.detail.name).startsWith(guessKey) || guessKey.startsWith(norm(r.detail.name).split(' ')[0]))
+          : [];
+        if (named.length === 1) {
+          await showLookupCandidate(named[0].detail, dbLang, `Printed ${hints.numberOnly.localId}/${hints.numberOnly.total} + name → ${named[0].id}`, imgData);
+          return;
+        }
+        if (resolved.length === 1) {
+          await showLookupCandidate(resolved[0].detail, dbLang, `Printed ${hints.numberOnly.localId}/${hints.numberOnly.total} → ${resolved[0].id}`, imgData);
+          return;
+        }
+        if (resolved.length > 1) {
+          renderCandidateList(resolved.map(r => normalizeCard(r.detail, dbLang)), dbLang, 'number match');
+          setScanStatus(`Number ${hints.numberOnly.localId} exists in ${resolved.length} sets. Pick the right card (no auto-add).`);
+          addScanLog({ status: 'info', title: `Ambiguous number ${hints.numberOnly.localId}/${hints.numberOnly.total}`, text: `Found in: ${resolved.map(r => r.id).join(', ')}`, imgData });
+          return;
+        }
+        setScanStatus(`Printed total ${hints.numberOnly.total} matches ${byTotal.length} sets (${byTotal.slice(0, 4).map(s => s.id).join(', ')}). Add a Set Context to pick one.`);
+        addScanLog({ status: 'info', title: 'Ambiguous set size', text: `Sets with ${hints.numberOnly.total} cards: ${byTotal.slice(0, 6).map(s => s.id).join(', ')}`, imgData });
       }
     }
 
@@ -3097,31 +3340,9 @@
             for (const r of top) {
               try { details.push(normalizeCard(await getCardDetail(r.id, lang), lang)); } catch (_) { /* skip */ }
             }
-            if (details.length && els.scanMatches) {
-              els.scanMatches.innerHTML = details.map((card, i) => {
-                const inColl = !!(store.printings[card.id] && isOwnedPrinting(store.printings[card.id]));
-                const img = cardImage(card);
-                return `
-                  <div class="scan-match-card ${i === 0 ? 'is-best' : ''}">
-                    ${img ? `<img class="scan-match-img" src="${esc(img)}" alt="${esc(card.name)}" loading="lazy" />` : ''}
-                    <div class="scan-match-name">${esc(card.name || 'Unknown')}</div>
-                    <div class="scan-match-sub">${esc(card.set?.name || '')} #${esc(card.localId || '?')}</div>
-                    <div class="scan-match-score">name match</div>
-                    <div class="scan-match-actions">
-                      <button class="mini-btn primary scan-name-add" data-id="${esc(card.id)}" data-lang="${esc(lang)}">${inColl ? 'ADD +1' : 'ADD'}</button>
-                    </div>
-                  </div>`;
-              }).join('');
-              $$('.scan-name-add', els.scanMatches).forEach(btn => btn.addEventListener('click', async () => {
-                const id = btn.getAttribute('data-id'); const l = btn.getAttribute('data-lang') || lang;
-                btn.disabled = true; btn.textContent = '...';
-                try {
-                  const p = await addPrintingById(id, l, 'scan-name-confirmed');
-                  btn.textContent = 'ADDED';
-                  addScanLog({ status: 'good', title: 'Added: ' + (p?.name || id), text: `${p?.set?.name || ''} #${p?.localId || ''} (${l.toUpperCase()})`, imgData: p?.image || imgData || '' });
-                  refreshAfterChange();
-                } catch (err) { console.error(err); btn.textContent = 'ERR'; btn.disabled = false; }
-              }));
+            if (details.length) {
+              const ranked = await rankScanCandidates(details, text, imgData);
+              renderCandidateList(ranked.map(r => r.card), lang, 'name match', Object.fromEntries(ranked.map(r => [r.card.id, r.reason])));
             }
             addScanLog({ status: 'info', title: `Name candidates: "${hints.nameGuess}"`, text: `${list.length} candidates (${lang.toUpperCase()}). Pick the right one from Matches.`, imgData });
             setScanStatus(`Found ${list.length} candidates for "${hints.nameGuess}". Pick the correct one (no auto-add).`);
