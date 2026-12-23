@@ -1490,16 +1490,19 @@
       let usedLang = lang;
       let setData = await getSet(setId, lang);
       let cards = Array.isArray(setData.cards) ? setData.cards : [];
-      if (!cards.length && lang !== 'en') {
-        els.setBrowseStatus.textContent = 'No cards in ' + lang.toUpperCase() + ' for "' + setId + '", trying EN...';
-        try {
-          const enData = await getSet(setId, 'en');
-          const enCards = Array.isArray(enData.cards) ? enData.cards : [];
-          if (enCards.length) { setData = enData; cards = enCards; usedLang = 'en'; }
-        } catch (_) { /* keep original */ }
+      if (!cards.length) {
+        const fallbacks = langFallbackOrder(lang).filter(l => l !== lang);
+        for (const fb of fallbacks) {
+          els.setBrowseStatus.textContent = 'No cards in ' + lang.toUpperCase() + ' for "' + setId + '", trying ' + fb.toUpperCase() + '...';
+          try {
+            const fbData = await getSet(setId, fb);
+            const fbCards = Array.isArray(fbData.cards) ? fbData.cards : [];
+            if (fbCards.length) { setData = fbData; cards = fbCards; usedLang = fb; break; }
+          } catch (_) { /* keep trying */ }
+        }
       }
       if (!cards.length) {
-        els.setBrowseStatus.textContent = 'Set "' + setId + '" loaded but has no cards in TCGdex for ' + lang.toUpperCase() + (lang !== 'en' ? ' or EN' : '') + '.';
+        els.setBrowseStatus.textContent = 'Set "' + setId + '" has no cards in TCGdex for ' + lang.toUpperCase() + ' (also tried JA/EN fallbacks).';
         return;
       }
       // Count owned
@@ -1971,9 +1974,22 @@
     return [...variants];
   }
 
+  function langFallbackOrder(preferredLang) {
+    const pref = String(preferredLang || 'en').toLowerCase();
+    // Korean releases match Japanese releases more closely than English.
+    const base = pref === 'ko'
+      ? ['ko', 'ja', 'en', 'zh-tw']
+      : pref === 'ja'
+        ? ['ja', 'ko', 'en', 'zh-tw']
+        : pref === 'zh-tw'
+          ? ['zh-tw', 'ja', 'ko', 'en']
+          : ['en', 'ja', 'ko', 'zh-tw'];
+    return base.filter((v, i, a) => v && a.indexOf(v) === i);
+  }
+
   async function resolveCardIdAcrossLangs(setId, localId, preferredLang) {
     const ids = cardIdVariants(setId, localId);
-    const langs = [preferredLang, 'en', 'ja', 'ko', 'zh-tw'].filter((v, i, a) => v && a.indexOf(v) === i);
+    const langs = langFallbackOrder(preferredLang);
     let lastErr = null;
     for (const id of ids) {
       for (const lang of langs) {
@@ -2019,7 +2035,7 @@
     // 2) Try name guess search
     if (hints.nameGuess) {
       setScanStatus(`Searching by name: "${hints.nameGuess}"...`);
-      const langsToTry = [dbLang, 'en', 'ko', 'ja'].filter((v, i, a) => v && a.indexOf(v) === i);
+      const langsToTry = langFallbackOrder(dbLang);
       for (const lang of langsToTry) {
         try {
           const results = await searchCardsByName(hints.nameGuess, lang);
