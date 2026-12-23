@@ -1469,7 +1469,7 @@
     }).join('');
 
     // Wire add buttons
-    $$('.lib-add-btn', els.libraryResults).forEach(btn => {
+    $('.lib-add-btn', els.libraryResults).forEach(btn => {
       btn.addEventListener('click', async () => {
         const id = btn.getAttribute('data-id');
         const cardLang = btn.getAttribute('data-lang') || lang;
@@ -1477,19 +1477,86 @@
         btn.textContent = '...';
         try {
           await addPrintingById(id, cardLang, 'library');
-          btn.textContent = 'OWNED';
+          btn.textContent = 'ADD +1';
           btn.classList.remove('primary');
-          refreshAfterChange();
-          // update row style
           const row = btn.closest('.search-printing-row');
-          if (row) row.classList.add('in-collection');
-          const badge = row ? row.querySelector('.lib-owned-badge') : null;
-          if (badge) { badge.textContent = 'OWNED'; badge.style.display = ''; }
+          if (row) {
+            row.classList.add('in-collection');
+            const badge = row.querySelector('.lib-owned-badge');
+            if (badge) { badge.textContent = 'OWNED'; badge.style.display = ''; }
+            const cb = row.querySelector('.own-check-input');
+            if (cb) cb.checked = true;
+            const lbl = row.querySelector('.own-check-label');
+            if (lbl) lbl.textContent = 'Owned';
+            const wrap = row.querySelector('.own-check');
+            if (wrap) wrap.classList.add('owned');
+          }
+          refreshAfterChange();
         } catch (err) {
           console.error(err);
           btn.textContent = 'ERR';
           btn.disabled = false;
           setTimeout(() => { btn.textContent = 'ADD'; }, 1200);
+        }
+      });
+    });
+
+    // Wire owned checkboxes (fast toggle)
+    $('.own-check-input', els.libraryResults).forEach(cb => {
+      cb.addEventListener('change', async () => {
+        const id = cb.getAttribute('data-id');
+        const cardLang = cb.getAttribute('data-lang') || lang;
+        const row = cb.closest('.search-printing-row');
+        const label = row ? row.querySelector('.own-check-label') : null;
+        const wrap = row ? row.querySelector('.own-check') : null;
+        const badge = row ? row.querySelector('.lib-owned-badge') : null;
+        const addBtn = row ? row.querySelector('.lib-add-btn') : null;
+
+        if (cb.checked) {
+          cb.disabled = true;
+          if (label) label.textContent = '...';
+          try {
+            await addPrintingById(id, cardLang, 'library');
+            if (row) row.classList.add('in-collection');
+            if (wrap) wrap.classList.add('owned');
+            if (label) label.textContent = 'Owned';
+            if (badge) { badge.textContent = 'OWNED'; badge.style.display = ''; }
+            if (addBtn) { addBtn.textContent = 'ADD +1'; addBtn.classList.remove('primary'); }
+            refreshAfterChange();
+          } catch (err) {
+            console.error(err);
+            cb.checked = false;
+            if (label) label.textContent = 'Owned?';
+            alert('Could not add card: ' + (err.message || err));
+          } finally {
+            cb.disabled = false;
+          }
+        } else {
+          // Unmark this printing; also clear other owned printings of same mechanic variant.
+          try {
+            const detail = store.printings[id] || await getCardDetail(id, cardLang).catch(() => null);
+            if (detail) {
+              const sig = mechanicSignature(detail);
+              for (const p of Object.values(store.printings)) {
+                if (!p || !isOwnedPrinting(p)) continue;
+                const samePokemon = ((Array.isArray(p.dexId) && p.dexId[0]) && (Array.isArray(detail.dexId) && detail.dexId[0]))
+                  ? p.dexId[0] === detail.dexId[0]
+                  : norm(p.name) === norm(detail.name);
+                if (samePokemon && mechanicSignature(p) === sig) {
+                  setOwned(p.id, false);
+                }
+              }
+            }
+            if (store.printings[id]) setOwned(id, false);
+          } catch (e) {
+            if (store.printings[id]) setOwned(id, false);
+          }
+          if (row) row.classList.remove('in-collection');
+          if (wrap) wrap.classList.remove('owned');
+          if (label) label.textContent = 'Owned?';
+          if (badge) { badge.textContent = ''; badge.style.display = 'none'; }
+          if (addBtn) { addBtn.textContent = 'ADD'; addBtn.classList.add('primary'); }
+          refreshAfterChange();
         }
       });
     });
@@ -1509,7 +1576,11 @@
     const printNote = printCount > 1 ? ` • ${printCount} reprints` : '';
     const ownedNote = ownedCount > 0 ? ` • ${ownedCount} owned copy record${ownedCount === 1 ? '' : 's'}` : '';
     return `
-      <div class="search-printing-row ${inCollection ? 'in-collection' : ''}">
+      <div class="search-printing-row ${inCollection ? 'in-collection' : ''}" data-card-id="${esc(id)}" data-lang="${esc(lang)}">
+        <label class="own-check ${inCollection ? 'owned' : ''}" title="Mark as owned / not owned">
+          <input type="checkbox" class="own-check-input" data-id="${esc(id)}" data-lang="${esc(lang)}" ${inCollection ? 'checked' : ''} />
+          <span class="own-check-label">${inCollection ? 'Owned' : 'Owned?'}</span>
+        </label>
         ${img ? `<img class="search-card-img" src="${esc(img)}" alt="" loading="lazy" />` : `<div class="search-card-img"></div>`}
         <div class="search-card-meta">
           <div class="search-card-title">${esc(setInfo.name || setInfo.id || 'Set')} #${esc(card.localId || '?')}</div>
@@ -1517,7 +1588,7 @@
         </div>
         <div class="search-card-actions">
           <span class="badge badge-owned lib-owned-badge" style="${inCollection ? '' : 'display:none;'}">${inCollection ? 'OWNED' : ''}</span>
-          <button class="mini-btn ${inCollection ? '' : 'primary'} lib-add-btn" data-id="${esc(id)}" data-lang="${esc(lang)}">${inCollection ? 'ADD +1' : 'OWN THIS'}</button>
+          <button class="mini-btn ${inCollection ? '' : 'primary'} lib-add-btn" data-id="${esc(id)}" data-lang="${esc(lang)}">${inCollection ? 'ADD +1' : 'ADD'}</button>
         </div>
       </div>`;
   }
