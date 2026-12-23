@@ -1,0 +1,567 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Pokédex Collection</title>
+  <meta name="description" content="A Pokédex-style Pokémon TCG collection tracker." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&family=Nunito:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Ambient background -->
+  <div class="ambient">
+    <div class="ambient-glow ambient-glow-a"></div>
+    <div class="ambient-glow ambient-glow-b"></div>
+  </div>
+
+  <div class="app" id="app">
+
+    <!-- ==================== LOGIN / CLOSED POKEDEX ==================== -->
+    <section class="login-scene" id="loginScene">
+      <div class="login-wrap">
+        <p class="login-kicker">PERSONAL COLLECTION SYSTEM</p>
+
+        <div class="pokedex pokedex-closed" id="pokedexClosed">
+          <!-- TOP SHELL -->
+          <div class="pd-shell pd-top">
+            <div class="pd-top-bar">
+              <div class="lens-cluster">
+                <button class="lens-main" id="loginLensBtn" type="button" aria-label="Camera lens" title="Scanner (log in first)">
+                  <span class="lens-ring"></span>
+                  <span class="lens-glass">
+                    <span class="lens-highlight"></span>
+                    <span class="lens-highlight lens-highlight-sm"></span>
+                  </span>
+                </button>
+                <div class="led-row">
+                  <span class="led led-red"></span>
+                  <span class="led led-yellow"></span>
+                  <span class="led led-green"></span>
+                </div>
+              </div>
+              <div class="pd-top-cut"></div>
+            </div>
+            <div class="pd-hinge">
+              <div class="hinge-notch"></div>
+              <div class="hinge-notch hinge-notch-r"></div>
+            </div>
+          </div>
+
+          <!-- CLOSED FRONT BODY (login form lives here) -->
+          <div class="pd-shell pd-body pd-body-closed">
+            <div class="pd-body-inner">
+              <div class="screen-bezel screen-bezel-login">
+                <div class="bezel-screws">
+                  <span class="screw"></span><span class="screw"></span>
+                </div>
+                <div class="screen screen-login">
+                  <div class="screen-scanlines"></div>
+                  <div class="screen-content login-screen-content">
+                    <div class="login-brand">
+                      <div class="login-brand-small">KANTO REGION</div>
+                      <div class="login-brand-main">POKéDEX</div>
+                      <div class="login-brand-sub">Collection Registry</div>
+                    </div>
+
+                    <form class="login-form" id="loginForm" autocomplete="off">
+                      <label class="pd-label" for="loginUser">TRAINER ID</label>
+                      <input class="pd-input" id="loginUser" name="username" type="text" placeholder="username" autocomplete="username" spellcheck="false" />
+
+                      <label class="pd-label" for="loginPass">ACCESS CODE</label>
+                      <input class="pd-input" id="loginPass" name="password" type="password" placeholder="password" autocomplete="current-password" />
+
+                      <div class="login-error" id="loginError" role="status" aria-live="polite"></div>
+
+                      <button class="pd-btn pd-btn-primary pd-btn-login" id="loginBtn" type="submit">
+                        <span class="pd-btn-icon">&#9654;</span> OPEN POKÉDEX
+                      </button>
+                    </form>
+
+                    <div class="login-hint">Authorized trainers only.</div>
+                  </div>
+                </div>
+                <div class="bezel-bottom">
+                  <span class="bezel-dot"></span>
+                  <div class="bezel-vents">
+                    <span></span><span></span><span></span><span></span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pd-controls-row">
+                <div class="pd-dpad" aria-hidden="true">
+                  <span class="dpad-v"></span><span class="dpad-h"></span><span class="dpad-center"></span>
+                </div>
+                <div class="pd-action-cluster">
+                  <div class="pd-pill-btn pd-pill-green"></div>
+                  <div class="pd-pill-btn pd-pill-blue"></div>
+                </div>
+                <div class="pd-numpad" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span><span></span>
+                  <span></span><span></span><span></span><span></span><span></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <p class="login-footer-note">Gotta collect &apos;em all.</p>
+      </div>
+    </section>
+
+    <!-- ==================== OPEN POKEDEX / MAIN APP ==================== -->
+    <section class="dex-scene hidden" id="dexScene">
+      <div class="dex-shell" id="dexShell">
+
+        <!-- TOP HEADER (always visible when open) -->
+        <header class="dex-header">
+          <div class="dex-header-left">
+            <div class="lens-cluster lens-cluster-sm">
+              <button class="lens-main lens-main-btn" id="cameraScanBtn" type="button" aria-label="Open scanner" title="Open card scanner">
+                <span class="lens-ring"></span>
+                <span class="lens-glass">
+                  <span class="lens-highlight"></span>
+                  <span class="lens-highlight lens-highlight-sm"></span>
+                </span>
+                <span class="lens-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                    <circle cx="12" cy="13" r="4"/>
+                  </svg>
+                </span>
+              </button>
+              <div class="led-row">
+                <span class="led led-red led-on"></span>
+                <span class="led led-yellow"></span>
+                <span class="led led-green led-on"></span>
+              </div>
+            </div>
+            <div class="dex-title-block">
+              <div class="dex-title">POKéDEX</div>
+              <div class="dex-subtitle">COLLECTION REGISTRY <span class="dex-user" id="dexUserLabel"></span></div>
+            </div>
+          </div>
+          <div class="dex-header-right">
+            <div class="dex-clock" id="dexClock"></div>
+            <button class="pd-btn pd-btn-small pd-btn-dark" id="logoutBtn" type="button">LOG OUT</button>
+          </div>
+        </header>
+
+        <div class="dex-hinge-bar">
+          <div class="hinge-notch"></div>
+          <div class="hinge-ridge"></div>
+          <div class="hinge-notch hinge-notch-r"></div>
+        </div>
+
+        <!-- NAV TABS -->
+        <nav class="dex-nav" aria-label="Main sections">
+          <button class="dex-tab active" data-tab="overview" type="button">
+            <span class="dex-tab-icon">&#9673;</span>
+            <span class="dex-tab-label">OVERVIEW</span>
+          </button>
+          <button class="dex-tab" data-tab="collection" type="button">
+            <span class="dex-tab-icon">&#9776;</span>
+            <span class="dex-tab-label">COLLECTION</span>
+          </button>
+          <button class="dex-tab" data-tab="library" type="button">
+            <span class="dex-tab-icon">&#128214;</span>
+            <span class="dex-tab-label">LIBRARY</span>
+          </button>
+          <button class="dex-tab" data-tab="goals" type="button">
+            <span class="dex-tab-icon">&#9733;</span>
+            <span class="dex-tab-label">GOALS</span>
+          </button>
+        </nav>
+        <!-- MAIN SCREEN AREA -->
+        <main class="dex-main">
+
+          <!-- ===== OVERVIEW TAB ===== -->
+          <section class="dex-panel" id="panel-overview">
+            <div class="panel-grid panel-grid-overview">
+              <div class="pd-card pd-card-hero">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">TRAINER OVERVIEW</h2>
+                </div>
+                <div class="pd-card-body">
+                  <div class="stat-tiles" id="overviewStats">
+                    <div class="stat-tile">
+                      <div class="stat-value" id="statOwnedPokemon">0</div>
+                      <div class="stat-label">POKÉMON OWNED</div>
+                    </div>
+                    <div class="stat-tile">
+                      <div class="stat-value" id="statTotalCards">0</div>
+                      <div class="stat-label">TOTAL CARDS</div>
+                    </div>
+                    <div class="stat-tile">
+                      <div class="stat-value" id="statPlayable">0</div>
+                      <div class="stat-label">PLAYABLE (4+)</div>
+                    </div>
+                    <div class="stat-tile">
+                      <div class="stat-value" id="statNearPlayable">0</div>
+                      <div class="stat-label">NEAR PLAYABLE</div>
+                    </div>
+                    <div class="stat-tile">
+                      <div class="stat-value" id="statUniquePrints">0</div>
+                      <div class="stat-label">UNIQUE PRINTS</div>
+                    </div>
+                    <div class="stat-tile">
+                      <div class="stat-value" id="statSetsTouched">0</div>
+                      <div class="stat-label">SETS TOUCHED</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pd-card">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">COLLECTION BY GENERATION</h2>
+                </div>
+                <div class="pd-card-body">
+                  <div class="gen-bars" id="genBars">
+                    <div class="empty-note">Add cards to see your generation breakdown.</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pd-card">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">TOP SETS IN YOUR COLLECTION</h2>
+                </div>
+                <div class="pd-card-body">
+                  <div class="set-bars" id="setBars">
+                    <div class="empty-note">Add cards to see your set breakdown.</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pd-card">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">PRIORITY CATCH LIST</h2>
+                  <span class="pd-card-head-sub">closest to playable</span>
+                </div>
+                <div class="pd-card-body">
+                  <div class="priority-list" id="priorityList">
+                    <div class="empty-note">No near-playable Pokémon yet. Add cards in the Library.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ===== COLLECTION TAB ===== -->
+          <section class="dex-panel hidden" id="panel-collection">
+            <div class="panel-grid panel-grid-collection">
+              <div class="pd-card pd-card-wide">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">MY COLLECTION</h2>
+                  <span class="pd-card-head-sub" id="collectionCountLabel">0 Pokémon</span>
+                </div>
+                <div class="pd-card-body">
+                  <div class="toolbar">
+                    <div class="toolbar-left">
+                      <input class="pd-input pd-input-inline" id="collectionFilterInput" type="search" placeholder="Filter your collection..." />
+                      <select class="pd-select" id="collectionFilterSelect">
+                        <option value="all">All owned</option>
+                        <option value="near">Near playable (1-3)</option>
+                        <option value="playable">Playable (4+)</option>
+                        <option value="missing">Missing variants</option>
+                      </select>
+                    </div>
+                    <div class="toolbar-right">
+                      <label class="pd-label-inline" for="collectionSortSelect">SORT</label>
+                      <select class="pd-select" id="collectionSortSelect">
+                        <option value="evo-az">Evolution chain (A-Z)</option>
+                        <option value="dex">Pokédex # (no chains)</option>
+                        <option value="az">Alphabetical (A-Z)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="collection-list" id="collectionList">
+                    <div class="empty-note">Your collection is empty. Open the <strong>Library</strong> tab to search for Pokémon and add cards you own.</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pd-card pd-card-detail" id="collectionDetailCard">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">POKéDEX ENTRY</h2>
+                  <span class="pd-card-head-sub" id="detailDexNo">---</span>
+                </div>
+                <div class="pd-card-body">
+                  <div class="detail-empty" id="detailEmpty">
+                    <div class="detail-empty-icon">&#9675;</div>
+                    <p>Select a Pokémon from your collection to see its entry.</p>
+                  </div>
+                  <div class="detail-content hidden" id="detailContent">
+                    <div class="detail-hero">
+                      <div class="detail-art-wrap">
+                        <img class="detail-art" id="detailArt" src="" alt="" />
+                        <div class="detail-art-empty" id="detailArtEmpty">?</div>
+                      </div>
+                      <div class="detail-id">
+                        <div class="detail-name" id="detailName">---</div>
+                        <div class="detail-meta" id="detailMeta">---</div>
+                        <div class="detail-types" id="detailTypes"></div>
+                        <div class="detail-progress">
+                          <div class="detail-progress-label"><span id="detailProgressText">0/4 cards</span><span id="detailProgressState" class="badge badge-missing">NOT PLAYABLE</span></div>
+                          <div class="progress-bar"><div class="progress-bar-fill" id="detailProgressFill" style="width:0%"></div></div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="detail-section">
+                      <h3 class="detail-section-title">EVOLUTION CHAIN</h3>
+                      <div class="evo-chain" id="detailEvoChain">
+                        <div class="empty-note small">Evolution data loads when available.</div>
+                      </div>
+                    </div>
+
+                    <div class="detail-section">
+                      <h3 class="detail-section-title">MECHANICAL VARIANTS</h3>
+                      <div class="detail-variants" id="detailVariants"></div>
+                    </div>
+
+                    <div class="detail-section">
+                      <h3 class="detail-section-title">OWNED PRINTINGS</h3>
+                      <div class="detail-printings" id="detailPrintings"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+          <!-- ===== LIBRARY TAB ===== -->
+          <section class="dex-panel hidden" id="panel-library">
+            <div class="panel-grid panel-grid-library">
+              <div class="pd-card">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">POKéMON LIBRARY</h2>
+                  <span class="pd-card-head-sub">search &amp; add cards</span>
+                </div>
+                <div class="pd-card-body">
+                  <p class="help-text">Search by Pokémon name, then add the printings you own. Use the camera lens button (top-left) to scan a card.</p>
+                  <div class="toolbar">
+                    <div class="toolbar-left toolbar-grow">
+                      <input class="pd-input" id="librarySearchInput" type="search" placeholder="Search Pokémon name (e.g. Pikachu, Eevee)..." />
+                      <button class="pd-btn pd-btn-primary" id="librarySearchBtn" type="button">SEARCH</button>
+                    </div>
+                    <div class="toolbar-right">
+                      <select class="pd-select" id="libraryLangSelect" title="Card language for search results">
+                        <option value="en">English</option>
+                        <option value="ko">Korean</option>
+                        <option value="ja">Japanese</option>
+                        <option value="zh-tw">Chinese (TW)</option>
+                        <option value="fr">French</option>
+                        <option value="de">German</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="search-status" id="librarySearchStatus"></div>
+                  <div class="library-results" id="libraryResults"></div>
+                </div>
+              </div>
+
+              <div class="pd-card">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">MANUAL ADD / NON-ENGLISH</h2>
+                </div>
+                <div class="pd-card-body">
+                  <p class="help-text">For Korean/Japanese cards, enter the set ID and card number printed on the card (language doesn't matter). Example: <code>sv2a</code> + <code>001</code>.</p>
+                  <div class="manual-add-row">
+                    <input class="pd-input" id="manualSetInput" type="text" placeholder="Set ID (e.g. sv2a)" />
+                    <input class="pd-input" id="manualNumInput" type="text" placeholder="Number (e.g. 001)" />
+                    <select class="pd-select" id="manualLangSelect">
+                      <option value="en">EN</option>
+                      <option value="ko">KO</option>
+                      <option value="ja">JA</option>
+                      <option value="zh-tw">ZH-TW</option>
+                    </select>
+                    <button class="pd-btn pd-btn-primary" id="manualAddBtn" type="button">ADD</button>
+                  </div>
+                  <div class="search-status" id="manualAddStatus"></div>
+
+                  <div class="divider"></div>
+
+                  <h3 class="detail-section-title">BROWSE BY SET</h3>
+                  <p class="help-text">Load a set to see every card and mark what you own. Great for master set tracking.</p>
+                  <div class="manual-add-row">
+                    <input class="pd-input" id="setBrowseInput" type="text" placeholder="Set ID (e.g. base1, sv2a, swsh1)" />
+                    <select class="pd-select" id="setBrowseLangSelect">
+                      <option value="en">EN</option>
+                      <option value="ko">KO</option>
+                      <option value="ja">JA</option>
+                    </select>
+                    <button class="pd-btn" id="setBrowseBtn" type="button">LOAD SET</button>
+                  </div>
+                  <div class="search-status" id="setBrowseStatus"></div>
+                  <div class="set-browse-results" id="setBrowseResults"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ===== GOALS TAB ===== -->
+          <section class="dex-panel hidden" id="panel-goals">
+            <div class="panel-grid panel-grid-goals">
+              <div class="pd-card">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">COLLECTION GOALS</h2>
+                  <span class="pd-card-head-sub">catch &apos;em all, your way</span>
+                </div>
+                <div class="pd-card-body">
+                  <p class="help-text">Track progress toward the goals that matter to you. Generation goals count unique Pokémon owned. Set goals count owned printings in that set.</p>
+
+                  <div class="goal-add-row">
+                    <select class="pd-select" id="goalTypeSelect">
+                      <option value="generation">Generation goal</option>
+                      <option value="set">Set / master set goal</option>
+                      <option value="custom">Custom goal</option>
+                    </select>
+                    <select class="pd-select" id="goalGenSelect">
+                      <option value="1">Gen 1 - Kanto (151)</option>
+                      <option value="2">Gen 2 - Johto (100)</option>
+                      <option value="3">Gen 3 - Hoenn (135)</option>
+                      <option value="4">Gen 4 - Sinnoh (107)</option>
+                      <option value="5">Gen 5 - Unova (156)</option>
+                      <option value="6">Gen 6 - Kalos (72)</option>
+                      <option value="7">Gen 7 - Alola (88)</option>
+                      <option value="8">Gen 8 - Galar (96)</option>
+                      <option value="9">Gen 9 - Paldea (120)</option>
+                    </select>
+                    <input class="pd-input hidden" id="goalSetInput" type="text" placeholder="Set ID (e.g. base1)" />
+                    <input class="pd-input hidden" id="goalCustomName" type="text" placeholder="Goal name" />
+                    <input class="pd-input pd-input-small hidden" id="goalCustomTarget" type="number" min="1" placeholder="Target #" />
+                    <button class="pd-btn pd-btn-primary" id="goalAddBtn" type="button">ADD GOAL</button>
+                  </div>
+                  <div class="search-status" id="goalStatus"></div>
+
+                  <div class="goals-list" id="goalsList"></div>
+                </div>
+              </div>
+
+              <div class="pd-card">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">NEARLY PLAYABLE / PRIORITIZE</h2>
+                </div>
+                <div class="pd-card-body">
+                  <p class="help-text">Pokémon closest to the 4-card playable target. These are your best next catches.</p>
+                  <div class="priority-list" id="goalsPriorityList">
+                    <div class="empty-note">No data yet.</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pd-card">
+                <div class="pd-card-head">
+                  <span class="pd-card-head-dot"></span>
+                  <h2 class="pd-card-title">SET COMPLETION</h2>
+                </div>
+                <div class="pd-card-body">
+                  <p class="help-text">How much of each set you own (by printings you've added/owned). Load a set in Library to track master-set completion accurately.</p>
+                  <div class="set-bars" id="goalsSetBars">
+                    <div class="empty-note">No set data yet.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+        </main>
+
+        <!-- SCANNER DRAWER (opened by camera lens button) -->
+        <div class="scanner-drawer hidden" id="scannerDrawer" aria-hidden="true">
+          <div class="scanner-drawer-inner">
+            <div class="scanner-drawer-head">
+              <div class="scanner-drawer-title">
+                <span class="scanner-lens-dot"></span>
+                CARD SCANNER
+              </div>
+              <button class="pd-btn pd-btn-small pd-btn-dark" id="scannerCloseBtn" type="button">CLOSE</button>
+            </div>
+            <div class="scanner-drawer-body">
+              <div class="scanner-controls">
+                <select class="pd-select" id="scanLangSelect" title="Scan language">
+                  <option value="eng">OCR: English</option>
+                  <option value="kor">OCR: Korean</option>
+                  <option value="jpn">OCR: Japanese</option>
+                  <option value="chi_tra">OCR: Chinese (Trad)</option>
+                  <option value="eng+kor">OCR: English+Korean</option>
+                  <option value="eng+jpn">OCR: English+Japanese</option>
+                </select>
+                <select class="pd-select" id="scanApiLangSelect" title="TCGdex language">
+                  <option value="en">Card DB: English</option>
+                  <option value="ko">Card DB: Korean</option>
+                  <option value="ja">Card DB: Japanese</option>
+                  <option value="zh-tw">Card DB: Chinese (TW)</option>
+                </select>
+                <button class="pd-btn pd-btn-primary" id="scanStartBtn" type="button">START CAMERA</button>
+                <button class="pd-btn" id="scanCaptureBtn" type="button" disabled>CAPTURE</button>
+                <button class="pd-btn pd-btn-dark" id="scanStopBtn" type="button" disabled>STOP</button>
+              </div>
+              <p class="help-text">Point the camera at the card. For best results, fill the frame with the card and keep it flat. For non-English cards, pick the matching OCR/DB language or use manual set+number below.</p>
+
+              <div class="scanner-viewport">
+                <video id="scanVideo" class="scan-video" autoplay playsinline muted></video>
+                <canvas id="scanCanvas" class="scan-canvas"></canvas>
+                <div class="scan-overlay-frame">
+                  <div class="scan-corner scan-corner-tl"></div>
+                  <div class="scan-corner scan-corner-tr"></div>
+                  <div class="scan-corner scan-corner-bl"></div>
+                  <div class="scan-corner scan-corner-br"></div>
+                </div>
+                <div class="scan-status-badge" id="scanStatusBadge">CAMERA OFF</div>
+              </div>
+
+              <div class="manual-add-row">
+                <input class="pd-input" id="scanManualInput" type="text" placeholder="Manual: name or set-number (e.g. sv2a-001)" />
+                <button class="pd-btn" id="scanManualBtn" type="button">RESOLVE</button>
+              </div>
+              <div class="search-status" id="scanStatus"></div>
+
+              <div class="scan-log">
+                <div class="scan-log-head">
+                  <h3 class="detail-section-title">SCAN LOG</h3>
+                  <button class="pd-btn pd-btn-small pd-btn-dark" id="scanClearBtn" type="button">CLEAR</button>
+                </div>
+                <div class="scan-log-list" id="scanLogList">
+                  <div class="empty-note small">No scans yet.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="dex-footer">
+          <div class="dex-footer-left">
+            <span class="footer-indicator"></span>
+            <span>DATA SAVED LOCALLY</span>
+          </div>
+          <div class="dex-footer-right">
+            <button class="pd-btn pd-btn-small pd-btn-dark" id="exportBtn" type="button">EXPORT</button>
+            <label class="pd-btn pd-btn-small pd-btn-dark file-label">IMPORT <input type="file" id="importInput" accept="application/json" hidden /></label>
+            <span class="dex-footer-note">Pokémon TCG Collection Tracker</span>
+          </div>
+        </footer>
+      </div>
+    </section>
+
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

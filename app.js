@@ -1,0 +1,2129 @@
+﻿/* Pokédex Collection Tracker
+ * Static GitHub Pages app. No backend.
+ * - Gated login (client-side)
+ * - TCGdex v2 for card data (multi-language)
+ * - PokeAPI for evolution chains
+ * - localStorage for collection/goals
+ */
+(() => {
+  'use strict';
+
+  // -------------------- CONFIG --------------------
+  const LOGIN_USER = 'damon';
+  const LOGIN_PASS = 'warmachinerox';
+  const SESSION_KEY = 'pokedexSessionV1';
+  const STORE_KEY = 'pokedexCollectionV1';
+  const EVO_CACHE_KEY = 'pokedexEvoCacheV1';
+
+  const API_BASE = 'https://api.tcgdex.net/v2';
+  const POKEAPI = 'https://pokeapi.co/api/v2';
+
+  const RULE_TARGETS = { playableCards: 4 };
+
+  const GEN_RANGES = [
+    { gen: 1, label: 'Gen 1 - Kanto', start: 1, end: 151 },
+    { gen: 2, label: 'Gen 2 - Johto', start: 152, end: 251 },
+    { gen: 3, label: 'Gen 3 - Hoenn', start: 252, end: 386 },
+    { gen: 4, label: 'Gen 4 - Sinnoh', start: 387, end: 493 },
+    { gen: 5, label: 'Gen 5 - Unova', start: 494, end: 649 },
+    { gen: 6, label: 'Gen 6 - Kalos', start: 650, end: 721 },
+    { gen: 7, label: 'Gen 7 - Alola', start: 722, end: 809 },
+    { gen: 8, label: 'Gen 8 - Galar', start: 810, end: 905 },
+    { gen: 9, label: 'Gen 9 - Paldea', start: 906, end: 1025 },
+  ];
+
+  // -------------------- HELPERS --------------------
+  const $ = (id) => document.getElementById(id);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;', "'":'&#39;' }[m]));
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const now = () => Date.now();
+  const uid = () => 'g' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  const debounce = (fn, ms = 250) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+  function padDex(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num) || num <= 0) return '???';
+    return '#' + String(num).padStart(3, '0');
+  }
+  function dexNum(p) {
+    const d = Array.isArray(p.dexId) ? p.dexId[0] : p.dexId;
+    const n = Number(d);
+    return Number.isFinite(n) ? n : 99999;
+  }
+  function genForDex(dex) {
+    const n = Number(dex);
+    return GEN_RANGES.find(g => n >= g.start && n <= g.end) || null;
+  }
+  function prettyName(s) {
+    return String(s || '').replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).trim();
+  }
+  function typeClass(t) {
+    return 'type-' + String(t || '').toLowerCase().replace(/[^a-z]/g, '');
+  }
+  function setLabel(p) {
+    const setName = p.set?.name || p.set?.id || 'Unknown set';
+    const year = p.set?.releaseDate ? String(p.set.releaseDate).slice(0, 4) : (p.releaseDate ? String(p.releaseDate).slice(0, 4) : '-');
+    return { setName, year, localId: p.localId || '?' };
+  }
+  function cardImage(p) {
+    if (p.image) return p.image;
+    if (p.set?.id && p.localId) return `https://assets.tcgdex.net/en/${p.set.id}/${p.localId}/high.webp`;
+    return '';
+  }
+  function spriteUrl(dex) {
+    const n = Number(dex);
+    if (!Number.isFinite(n) || n <= 0 || n > 1025) return '';
+    return `https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/${n}.png`;
+  }
+
+  // -------------------- STORAGE --------------------
+  function freshStore() {
+    return {
+      v: 1,
+      updatedAt: 0,
+      displayChoices: {},
+      printings: {}, // keyed by card id (lang-aware id like en-base1-58)
+      goals: [],
+      // { id, type:'generation'|'set'|'custom', gen?, setId?, name, target, createdAt }
+    };
+  }
+  function loadStore() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return freshStore();
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return freshStore();
+      return {
+        v: 1,
+        updatedAt: parsed.updatedAt || 0,
+        displayChoices: parsed.displayChoices && typeof parsed.displayChoices === 'object' ? parsed.displayChoices : {},
+        printings: parsed.printings && typeof parsed.printings === 'object' ? parsed.printings : {},
+        goals: Array.isArray(parsed.goals) ? parsed.goals : [],
+      };
+    } catch { return freshStore(); }
+  }
+  function saveStore() {
+    store.updatedAt = now();
+    localStorage.setItem(STORE_KEY, JSON.stringify(store));
+  }
+  let store = loadStore();
+
+  // evo cache: { byDex: { [dex]: { chainId, root, chains: [[{dex,name}...], ...] } }, fetchedAt }
+  function loadEvoCache() {
+    try {
+      const raw = localStorage.getItem(EVO_CACHE_KEY);
+      if (!raw) return { byDex: {}, chainById: {} };
+      const p = JSON.parse(raw);
+      return { byDex: p.byDex || {}, chainById: p.chainById || {} };
+    } catch { return { byDex: {}, chainById: {} }; }
+  }
+  function saveEvoCache() {
+    try { localStorage.setItem(EVO_CACHE_KEY, JSON.stringify(evoCache)); } catch { /* ignore quota */ }
+  }
+  let evoCache = loadEvoCache();
+
+  // -------------------- API --------------------
+  async function fetchJson(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    return res.json();
+  }
+
+  const detailCache = new Map();
+  function detailCacheKey(lang, id) { return `${lang}|${id}`; }
+
+  async function getCardDetail(id, lang = 'en') {
+    const key = detailCacheKey(lang, id);
+    if (detailCache.has(key)) return detailCache.get(key);
+    const data = await fetchJson(`${API_BASE}/${encodeURIComponent(lang)}/cards/${encodeURIComponent(id)}`);
+    detailCache.set(key, data);
+    return data;
+  }
+
+  async function searchCardsByName(name, lang = 'en') {
+    const q = encodeURIComponent(String(name || '').trim());
+    if (!q) return [];
+    return fetchJson(`${API_BASE}/${encodeURIComponent(lang)}/cards?name=${q}`);
+  }
+
+  async function getSet(setId, lang = 'en') {
+    return fetchJson(`${API_BASE}/${encodeURIComponent(lang)}/sets/${encodeURIComponent(setId)}`);
+  }
+
+  // -------------------- CARD NORMALIZATION / GROUPING --------------------
+  function pokemonKey(card) {
+    const dex = dexNum(card);
+    if (dex !== 99999) return `dex:${dex}`;
+    return `name:${norm(card.name)}`;
+  }
+  function pokemonLabel(card) {
+    const dex = dexNum(card);
+    const prefix = dex !== 99999 ? `${padDex(dex)} ` : '';
+    return prefix + (card.name || 'Unknown');
+  }
+  function mechanicSignature(card) {
+    const attacks = Array.isArray(card.attacks) ? card.attacks : [];
+    const abilities = Array.isArray(card.abilities) ? card.abilities : [];
+    const parts = [];
+    for (const ab of abilities) parts.push(`A:${norm(ab.type)}:${norm(ab.name)}:${norm(ab.effect)}`);
+    for (const at of attacks) {
+      const cost = Array.isArray(at.cost) ? at.cost.map(norm).join('+') : '';
+      parts.push(`M:${norm(at.name)}:${cost}:${norm(at.damage)}:${norm(at.effect)}`);
+    }
+    if (!parts.length) return `base:${norm(card.name)}:${norm(card.stage)}:${norm(card.category||'pokemon')}`;
+    return parts.sort().join('|');
+  }
+  function mechanicSummary(card) {
+    const attacks = Array.isArray(card.attacks) ? card.attacks : [];
+    const abilities = Array.isArray(card.abilities) ? card.abilities : [];
+    const bits = [];
+    abilities.forEach(a => bits.push(`[${a.type || 'Ability'}] ${a.name}`));
+    attacks.forEach(a => bits.push(a.name + (a.damage ? ` (${a.damage})` : '')));
+    return bits.length ? bits.join(' • ') : (card.category === 'Trainer' ? (card.trainerType || 'Trainer') : (card.category || 'No attacks/abilities listed'));
+  }
+  function isOwnedPrinting(p) { return !!p && !!p.owned && (Number(p.qty) || 0) > 0; }
+  function variantKeysFor(p) {
+    const v = p.variants;
+    if (Array.isArray(v)) return v.map(String);
+    if (v && typeof v === 'object') return Object.keys(v).filter(k => v[k]);
+    return [];
+  }
+
+  function normalizeCard(detail, lang = 'en') {
+    const setInfo = detail.set || {};
+    const id = detail.id || '';
+    return {
+      id,
+      lang,
+      dexId: Array.isArray(detail.dexId) ? detail.dexId : (detail.dexId != null ? [detail.dexId] : []),
+      name: detail.name || 'Unknown',
+      set: { id: setInfo.id || '', name: setInfo.name || '', cardCount: setInfo.cardCount || null, releaseDate: setInfo.releaseDate || '' },
+      localId: String(detail.localId || ''),
+      rarity: detail.rarity || '',
+      types: detail.types || [],
+      stage: detail.stage || '',
+      hp: detail.hp || '',
+      evolveFrom: detail.evolveFrom || '',
+      image: detail.image ? `${detail.image}/high.webp` : (setInfo.id && detail.localId ? `https://assets.tcgdex.net/${lang}/${setInfo.id}/${detail.localId}/high.webp` : ''),
+      attacks: (detail.attacks || []).map(a => ({ name:a.name||'', cost:a.cost||[], damage:a.damage||'', effect:a.effect||'' })),
+      abilities: (detail.abilities || []).map(a => ({ name:a.name||'', type:a.type||'', effect:a.effect||'' })),
+      regulationMark: detail.regulationMark || '',
+      variants: detail.variants || null,
+      illustrator: detail.illustrator || '',
+      category: detail.category || '',
+      trainerType: detail.trainerType || '',
+    };
+  }
+
+  function ensurePrintingFromDetail(detail, source = 'manual', opts = {}) {
+    const lang = opts.lang || detail.lang || 'en';
+    const base = normalizeCard(detail, lang);
+    if (!base.id) return null;
+    const existing = store.printings[base.id];
+    const markOwned = opts.markOwned !== false;
+    if (existing) {
+      store.printings[base.id] = {
+        ...existing, ...base,
+        owned: existing.owned,
+        qty: existing.qty,
+        ownedVariants: existing.ownedVariants || {},
+        note: existing.note || '',
+        addedAt: existing.addedAt || now(),
+        source: existing.source || source,
+      };
+      if (markOwned && !existing.owned) { store.printings[base.id].owned = true; store.printings[base.id].qty = store.printings[base.id].qty || 1; }
+    } else {
+      const ownedVariants = {};
+      const vks = variantKeysFor(base);
+      if (vks.length && markOwned) ownedVariants[vks[0]] = true;
+      store.printings[base.id] = { ...base, owned: !!markOwned, qty: markOwned ? 1 : 0, ownedVariants, note: '', addedAt: now(), source };
+    }
+    saveStore();
+    return store.printings[base.id];
+  }
+
+  async function addPrintingById(id, lang = 'en', source = 'manual') {
+    const detail = await getCardDetail(id, lang);
+    return ensurePrintingFromDetail(detail, source, { markOwned: true, lang });
+  }
+
+  function setOwned(id, owned) {
+    const p = store.printings[id];
+    if (!p) return;
+    p.owned = !!owned;
+    if (p.owned && (!p.qty || p.qty < 1)) p.qty = 1;
+    if (!p.owned) p.qty = 0;
+    saveStore();
+  }
+  function adjustQty(id, delta) {
+    const p = store.printings[id];
+    if (!p) return;
+    const next = Math.max(0, (Number(p.qty) || 0) + delta);
+    p.qty = next;
+    p.owned = next > 0;
+    saveStore();
+  }
+  function removePrinting(id) {
+    delete store.printings[id];
+    saveStore();
+  }
+
+  // -------------------- EVOLUTION CHAINS (PokeAPI) --------------------
+  function extractDexFromSpeciesUrl(url) {
+    const m = String(url || '').match(/\/pokemon-species\/(\d+)\/?/);
+    return m ? Number(m[1]) : null;
+  }
+
+  function walkChain(node, prefix, out) {
+    const dex = extractDexFromSpeciesUrl(node?.species?.url);
+    const name = node?.species?.name || '';
+    const entry = { dex, name: prettyName(name), slug: name };
+    const next = [...prefix, entry];
+    const evolvesTo = Array.isArray(node?.evolves_to) ? node.evolves_to : [];
+    if (!evolvesTo.length) {
+      out.push(next);
+    } else {
+      for (const child of evolvesTo) walkChain(child, next, out);
+    }
+  }
+
+  async function fetchEvolutionForDex(dex) {
+    const n = Number(dex);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    if (evoCache.byDex[n]) return evoCache.byDex[n];
+
+    try {
+      const species = await fetchJson(`${POKEAPI}/pokemon-species/${n}`);
+      const chainUrl = species?.evolution_chain?.url;
+      if (!chainUrl) return null;
+      const chainIdMatch = String(chainUrl).match(/\/evolution-chain\/(\d+)\/?/);
+      const chainId = chainIdMatch ? Number(chainIdMatch[1]) : null;
+
+      let branches;
+      if (chainId && evoCache.chainById[chainId]) {
+        branches = evoCache.chainById[chainId];
+      } else {
+        const chainData = await fetchJson(chainUrl);
+        const out = [];
+        walkChain(chainData.chain, [], out);
+        // out is array of branches, each branch is array of {dex,name,slug}
+        branches = out.map(branch => branch.map(x => ({ dex: x.dex, name: x.name, slug: x.slug })));
+        if (chainId) evoCache.chainById[chainId] = branches;
+      }
+
+      // For each pokemon in any branch, store its info.
+      // A pokemon can appear in multiple branches (the root of a divergent chain appears in all).
+      // For the pokemon itself, we store the "primary" branch context AND all branches it belongs to.
+      const allDex = new Set();
+      branches.forEach(b => b.forEach(x => { if (x.dex) allDex.add(x.dex); }));
+
+      for (const d of allDex) {
+        // Find which branches this dex appears in
+        const memberBranches = branches.filter(b => b.some(x => x.dex === d));
+        // For a divergent root (like eevee), memberBranches.length > 1 and it's at index 0 in all.
+        // For a leaf (like vaporeon), it's in exactly 1 branch.
+        // We store all branches so we can render.
+        evoCache.byDex[d] = {
+          chainId,
+          dex: d,
+          branches: memberBranches,
+          // canonical single-branch for sorting: the first branch containing this dex
+          primaryBranch: memberBranches[0] || [],
+        };
+      }
+      saveEvoCache();
+      return evoCache.byDex[n] || null;
+    } catch (err) {
+      console.warn('evo fetch failed for', n, err);
+      return null;
+    }
+  }
+
+  // Build a display-friendly evolution chain for a pokemon.
+  // For divergent chains (eevee family), we show the root + the specific branch for this pokemon.
+  // If this pokemon IS the divergent root, we show all branches.
+  function getEvoDisplay(dex) {
+    const n = Number(dex);
+    const info = evoCache.byDex[n];
+    if (!info) return null;
+    const branches = info.branches || [];
+    if (!branches.length) return null;
+
+    // Is this pokemon the root of a divergent chain?
+    const isRootOfDivergent = branches.length > 1 && branches.every(b => b[0]?.dex === n);
+
+    if (isRootOfDivergent) {
+      return { type: 'divergent-root', dex: n, branches };
+    }
+
+    // Otherwise find the branch that ends with or contains this pokemon as a non-root divergence point.
+    // For a linear chain, just return the single branch.
+    // For a pokemon in a divergent family (like vaporeon), return its specific branch.
+    const branch = info.primaryBranch || branches[0];
+    return { type: 'linear', dex: n, branch, branches };
+  }
+
+  // For sorting/grouping by evolution chain:
+  // - "evolution chain (A-Z)" means group by the chain family, sorted alphabetically by the base (root) name.
+  //   Within a family, show the base then stage 1/2 in order. Divergent branches are shown as separate sub-chains.
+  // But the user said: "Evolution Sorting ... basic acting as their governing main category, then stage 1 and stage 2
+  // seperating from there. Pokemon with divergent evolution chains like eevee will have to have their divergent
+  // evolutionary chains categorized as seperate pokemon, so an umbreon and vaporeon would be fine to be in a party together"
+  //
+  // Interpretation: when viewing/sorting by evolution chain, group entries so that each "chain path" is a unit.
+  // For Eevee: show "Eevee > Vaporeon" as one chain entry/group, "Eevee > Umbreon" as another, etc.
+  // The base (Eevee) is the governing main category within that chain.
+  //
+  // For a simple linear chain like Bulbasaur>Ivysaur>Venusaur, that's one chain group.
+  //
+  // So the grouping key is: root slug + branch endpoint slug (for divergent) or just root slug (for linear).
+  function getChainGroupKey(dex, name) {
+    const n = Number(dex);
+    const info = evoCache.byDex[n];
+    if (!info || !info.branches || !info.branches.length) {
+      // fallback: group by own name (no chain info)
+      return { key: `solo:${norm(name)}`, rootName: name, rootDex: n || 99999, branchIndex: 0, sortName: norm(name) };
+    }
+    const branches = info.branches;
+    const isRootOfDivergent = branches.length > 1 && branches.every(b => b[0]?.dex === n);
+
+    if (isRootOfDivergent) {
+      // The root itself: it belongs to the "family" but is not a specific branch endpoint.
+      // We'll place it as its own group header context; but the user wants branches categorized separately.
+      // We'll return a special key that means "root of divergent family".
+      const rootName = info.primaryBranch?.[0]?.name || prettyName(name);
+      return { key: `family-root:${n}`, rootName, rootDex: n, branchIndex: -1, sortName: norm(rootName), isDivergentRoot: true };
+    }
+
+    // Find the branch this pokemon belongs to.
+    const branch = info.primaryBranch || branches[0];
+    const root = branch[0] || { dex: n, name: prettyName(name) };
+    const isLinear = branches.length === 1;
+
+    if (isLinear) {
+      return { key: `chain:${root.dex || norm(root.name)}`, rootName: root.name, rootDex: root.dex || 99999, branchIndex: 0, sortName: norm(root.name) };
+    }
+
+    // Divergent: key by root + this specific branch's terminal pokemon
+    const terminal = branch[branch.length - 1] || branch[0];
+    // But wait - what about the middle stages in a divergent branch? (rare, but possible in future)
+    // Use the full branch path as key so all members of THIS branch group together.
+    const branchKey = branch.map(x => x.dex || norm(x.name)).join('-');
+    return { key: `branch:${root.dex || norm(root.name)}:${branchKey}`, rootName: root.name, rootDex: root.dex || 99999, branchIndex: 0, sortName: norm(root.name), branchTerminal: terminal.name };
+  }
+
+  // -------------------- DERIVED VIEW MODEL --------------------
+  function getOwnedPrintings() {
+    return Object.values(store.printings).filter(isOwnedPrinting);
+  }
+
+  function buildPokemonGroups() {
+    // Group all printings by pokemon identity (dex or name)
+    const byPokemon = new Map();
+    for (const p of Object.values(store.printings)) {
+      // Only include pokemon cards (not trainers/energy) in the pokemon collection view
+      const cat = (p.category || '').toLowerCase();
+      if (cat && cat !== 'pokemon') continue;
+      const pk = pokemonKey(p);
+      if (!byPokemon.has(pk)) {
+        byPokemon.set(pk, {
+          key: pk,
+          dex: dexNum(p),
+          name: p.name || 'Unknown',
+          label: pokemonLabel(p),
+          printings: [],
+        });
+      }
+      byPokemon.get(pk).printings.push(p);
+    }
+
+    const groups = [...byPokemon.values()].map(g => {
+      // mechanical variants
+      const byMech = new Map();
+      for (const p of g.printings) {
+        const mk = mechanicSignature(p);
+        if (!byMech.has(mk)) byMech.set(mk, { key: mk, printings: [], summary: mechanicSummary(p), representative: p });
+        byMech.get(mk).printings.push(p);
+      }
+      const mechVariants = [...byMech.values()].map(m => {
+        m.printings.sort((a,b) => String(a.set?.releaseDate||'').localeCompare(String(b.set?.releaseDate||'')) || String(a.localId).localeCompare(String(b.localId), undefined, {numeric:true}));
+        m.ownedPrintings = m.printings.filter(isOwnedPrinting);
+        m.owned = m.ownedPrintings.length > 0;
+        m.totalCopies = m.printings.reduce((s,p) => s + (isOwnedPrinting(p) ? (Number(p.qty)||0) : 0), 0);
+        const displayId = store.displayChoices[`${g.key}::${m.key}`] || store.displayChoices[g.key];
+        m.display = m.printings.find(x => x.id === displayId && isOwnedPrinting(x)) || m.ownedPrintings[0] || m.printings[0];
+        return m;
+      });
+      mechVariants.sort((a,b) => a.summary.localeCompare(b.summary));
+
+      g.mechVariants = mechVariants;
+      g.ownedVariantCount = mechVariants.filter(v => v.owned).length;
+      g.totalVariantCount = mechVariants.length;
+      g.ownedPrintingCount = g.printings.filter(isOwnedPrinting).length;
+      g.totalCopies = g.printings.reduce((s,p) => s + (isOwnedPrinting(p) ? (Number(p.qty)||0) : 0), 0);
+      g.isPlayable = g.ownedVariantCount >= RULE_TARGETS.playableCards;
+      g.nearPlayable = !g.isPlayable && g.ownedVariantCount > 0;
+
+      const displayId = store.displayChoices[g.key];
+      g.display = g.printings.find(x => x.id === displayId && isOwnedPrinting(x))
+        || g.mechVariants.find(v => v.display && isOwnedPrinting(v.display))?.display
+        || g.printings.find(isOwnedPrinting)
+        || g.printings[0];
+
+      // evo info
+      g.evo = (g.dex !== 99999) ? (evoCache.byDex[g.dex] || null) : null;
+      g.chainInfo = getChainGroupKey(g.dex, g.name);
+      g.gen = genForDex(g.dex);
+
+      return g;
+    });
+
+    return groups;
+  }
+
+  function sortGroupsFlat(groups, mode) {
+    const arr = [...groups];
+    if (mode === 'az') {
+      arr.sort((a,b) => a.name.localeCompare(b.name) || a.dex - b.dex);
+    } else {
+      // dex (default flat)
+      arr.sort((a,b) => (a.dex - b.dex) || a.name.localeCompare(b.name));
+    }
+    return arr;
+  }
+
+  function buildEvolutionChainGroups(groups) {
+    // Build chain groups for "Evolution chain (A-Z)" mode.
+    // Each group is a "family" (root) containing one or more branches.
+    // Divergent families produce multiple branch-groups, each shown separately,
+    // with the basic/root as the governing header.
+    //
+    // Strategy:
+    // 1. For each pokemon group, determine its chain family root.
+    // 2. Cluster pokemon groups by family root.
+    // 3. Within a family, if divergent, split into per-branch groups.
+    // 4. Sort families alphabetically by root name.
+
+    const familyMap = new Map(); // rootKey -> { rootDex, rootName, members: [group], branches: [] }
+
+    for (const g of groups) {
+      const info = g.chainInfo;
+      const rootKey = (g.dex !== 99999 && info.rootDex !== 99999) ? `root:${info.rootDex}` : `root:${norm(info.rootName || g.name)}`;
+      if (!familyMap.has(rootKey)) {
+        familyMap.set(rootKey, {
+          rootKey,
+          rootDex: info.rootDex || g.dex,
+          rootName: info.rootName || g.name,
+          members: [],
+        });
+      }
+      familyMap.get(rootKey).members.push(g);
+    }
+
+    const result = [];
+
+    for (const family of familyMap.values()) {
+      // Determine if this family is divergent based on evo cache
+      const rootDex = family.rootDex;
+      const evoInfo = (rootDex && rootDex !== 99999) ? evoCache.byDex[rootDex] : null;
+      const branches = evoInfo?.branches || null;
+      const isDivergent = branches && branches.length > 1 && branches.every(b => b[0]?.dex === rootDex);
+
+      if (isDivergent) {
+        // Create one group per branch. Each group shows the root + that branch's members that are owned.
+        for (let bi = 0; bi < branches.length; bi++) {
+          const branch = branches[bi];
+          const branchDexSet = new Set(branch.map(x => x.dex).filter(Boolean));
+          const members = family.members.filter(m => branchDexSet.has(m.dex));
+          // Only include this branch group if it has any owned member
+          if (!members.length) continue;
+          // Sort members by position in branch
+          members.sort((a,b) => {
+            const ia = branch.findIndex(x => x.dex === a.dex);
+            const ib = branch.findIndex(x => x.dex === b.dex);
+            return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+          });
+          const terminal = branch[branch.length - 1];
+          const root = branch[0];
+          // Label: "Eevee → Vaporeon" style
+          const label = (terminal && terminal.dex !== root.dex)
+            ? `${root.name} → ${terminal.name}`
+            : root.name;
+          result.push({
+            key: `branch:${rootDex}:${bi}`,
+            label,
+            rootName: root.name,
+            rootDex: rootDex,
+            sortName: norm(root.name),
+            branchLabel: terminal?.name || '',
+            members,
+            isDivergentBranch: true,
+          });
+        }
+
+        // Also include any family members that weren't placed in a branch (shouldn't happen often)
+        const placedDex = new Set();
+        result.filter(r => r.rootDex === rootDex).forEach(r => r.members.forEach(m => placedDex.add(m.key)));
+        const leftovers = family.members.filter(m => !placedDex.has(m.key));
+        if (leftovers.length) {
+          leftovers.sort((a,b) => a.dex - b.dex);
+          result.push({
+            key: `branch:${rootDex}:leftover`,
+            label: family.rootName,
+            rootName: family.rootName,
+            rootDex: rootDex,
+            sortName: norm(family.rootName),
+            members: leftovers,
+            isDivergentBranch: false,
+          });
+        }
+      } else {
+        // Linear or unknown chain: one group
+        // Sort members by evolution stage order if we know it, else by dex
+        const linearBranch = (evoInfo?.primaryBranch && evoInfo.primaryBranch.length) ? evoInfo.primaryBranch : null;
+        const members = [...family.members];
+        if (linearBranch) {
+          members.sort((a,b) => {
+            const ia = linearBranch.findIndex(x => x.dex === a.dex);
+            const ib = linearBranch.findIndex(x => x.dex === b.dex);
+            if (ia !== -1 && ib !== -1) return ia - ib;
+            if (ia !== -1) return -1;
+            if (ib !== -1) return 1;
+            return a.dex - b.dex;
+          });
+        } else {
+          // fallback: sort by stage hint then dex
+          const stageOrder = { basic: 0, stage1: 1, stage2: 2, vmax: 3, vstar: 3, ex: 0, mega: 3 };
+          members.sort((a,b) => {
+            const sa = stageOrder[norm(a.display?.stage || a.printings[0]?.stage || '')] ?? 9;
+            const sb = stageOrder[norm(b.display?.stage || b.printings[0]?.stage || '')] ?? 9;
+            if (sa !== sb) return sa - sb;
+            return a.dex - b.dex;
+          });
+        }
+
+        const label = members.length > 1
+          ? members.map(m => m.name).join(' → ')
+          : (family.rootName || members[0]?.name || 'Unknown');
+        result.push({
+          key: family.rootKey,
+          label,
+          rootName: family.rootName,
+          rootDex: family.rootDex,
+          sortName: norm(family.rootName || label),
+          members,
+          isDivergentBranch: false,
+        });
+      }
+    }
+
+    // Sort groups alphabetically by root name, then by branch label
+    result.sort((a,b) => (a.sortName || '').localeCompare(b.sortName || '') || (a.label || '').localeCompare(b.label || ''));
+    return result;
+  }
+
+  // -------------------- STATE --------------------
+  const ui = {
+    tab: 'overview',
+    selectedKey: null,
+    collectionFilter: 'all',
+    collectionQuery: '',
+    collectionSort: 'evo-az', // evo-az | dex | az
+    libraryLang: 'en',
+    scanStream: null,
+    scanBusy: false,
+  };
+
+  // -------------------- DOM REFS --------------------
+  const els = {
+    loginScene: $('loginScene'),
+    dexScene: $('dexScene'),
+    pokedexClosed: $('pokedexClosed'),
+    loginForm: $('loginForm'),
+    loginUser: $('loginUser'),
+    loginPass: $('loginPass'),
+    loginError: $('loginError'),
+    loginLensBtn: $('loginLensBtn'),
+
+    dexUserLabel: $('dexUserLabel'),
+    dexClock: $('dexClock'),
+    logoutBtn: $('logoutBtn'),
+    cameraScanBtn: $('cameraScanBtn'),
+
+    // overview
+    statOwnedPokemon: $('statOwnedPokemon'),
+    statTotalCards: $('statTotalCards'),
+    statPlayable: $('statPlayable'),
+    statNearPlayable: $('statNearPlayable'),
+    statUniquePrints: $('statUniquePrints'),
+    statSetsTouched: $('statSetsTouched'),
+    genBars: $('genBars'),
+    setBars: $('setBars'),
+    priorityList: $('priorityList'),
+
+    // collection
+    collectionFilterInput: $('collectionFilterInput'),
+    collectionFilterSelect: $('collectionFilterSelect'),
+    collectionSortSelect: $('collectionSortSelect'),
+    collectionList: $('collectionList'),
+    collectionCountLabel: $('collectionCountLabel'),
+
+    // detail
+    detailDexNo: $('detailDexNo'),
+    detailEmpty: $('detailEmpty'),
+    detailContent: $('detailContent'),
+    detailArt: $('detailArt'),
+    detailArtEmpty: $('detailArtEmpty'),
+    detailName: $('detailName'),
+    detailMeta: $('detailMeta'),
+    detailTypes: $('detailTypes'),
+    detailProgressText: $('detailProgressText'),
+    detailProgressState: $('detailProgressState'),
+    detailProgressFill: $('detailProgressFill'),
+    detailEvoChain: $('detailEvoChain'),
+    detailVariants: $('detailVariants'),
+    detailPrintings: $('detailPrintings'),
+
+    // library
+    librarySearchInput: $('librarySearchInput'),
+    librarySearchBtn: $('librarySearchBtn'),
+    libraryLangSelect: $('libraryLangSelect'),
+    librarySearchStatus: $('librarySearchStatus'),
+    libraryResults: $('libraryResults'),
+    manualSetInput: $('manualSetInput'),
+    manualNumInput: $('manualNumInput'),
+    manualLangSelect: $('manualLangSelect'),
+    manualAddBtn: $('manualAddBtn'),
+    manualAddStatus: $('manualAddStatus'),
+    setBrowseInput: $('setBrowseInput'),
+    setBrowseLangSelect: $('setBrowseLangSelect'),
+    setBrowseBtn: $('setBrowseBtn'),
+    setBrowseStatus: $('setBrowseStatus'),
+    setBrowseResults: $('setBrowseResults'),
+
+    // goals
+    goalTypeSelect: $('goalTypeSelect'),
+    goalGenSelect: $('goalGenSelect'),
+    goalSetInput: $('goalSetInput'),
+    goalCustomName: $('goalCustomName'),
+    goalCustomTarget: $('goalCustomTarget'),
+    goalAddBtn: $('goalAddBtn'),
+    goalStatus: $('goalStatus'),
+    goalsList: $('goalsList'),
+    goalsPriorityList: $('goalsPriorityList'),
+    goalsSetBars: $('goalsSetBars'),
+
+    // scanner
+    scannerDrawer: $('scannerDrawer'),
+    scannerCloseBtn: $('scannerCloseBtn'),
+    scanLangSelect: $('scanLangSelect'),
+    scanApiLangSelect: $('scanApiLangSelect'),
+    scanStartBtn: $('scanStartBtn'),
+    scanCaptureBtn: $('scanCaptureBtn'),
+    scanStopBtn: $('scanStopBtn'),
+    scanVideo: $('scanVideo'),
+    scanCanvas: $('scanCanvas'),
+    scanStatusBadge: $('scanStatusBadge'),
+    scanManualInput: $('scanManualInput'),
+    scanManualBtn: $('scanManualBtn'),
+    scanStatus: $('scanStatus'),
+    scanLogList: $('scanLogList'),
+    scanClearBtn: $('scanClearBtn'),
+
+    // footer
+    exportBtn: $('exportBtn'),
+    importInput: $('importInput'),
+  };
+
+  // -------------------- RENDERING --------------------
+  function computeStats() {
+    const groups = buildPokemonGroups();
+    const ownedGroups = groups.filter(g => g.ownedPrintingCount > 0);
+    const ownedPrintings = getOwnedPrintings();
+    const totalCards = ownedPrintings.reduce((s, p) => s + (Number(p.qty) || 0), 0);
+    const uniquePrints = ownedPrintings.length;
+    const playable = ownedGroups.filter(g => g.isPlayable).length;
+    const nearPlayable = ownedGroups.filter(g => g.nearPlayable).length;
+    const setsTouched = new Set(ownedPrintings.map(p => p.set?.id).filter(Boolean)).size;
+    return { groups, ownedGroups, ownedPrintings, totalCards, uniquePrints, playable, nearPlayable, setsTouched };
+  }
+
+  function renderOverview() {
+    const { ownedGroups, ownedPrintings, totalCards, uniquePrints, playable, nearPlayable, setsTouched } = computeStats();
+
+    els.statOwnedPokemon.textContent = String(ownedGroups.length);
+    els.statTotalCards.textContent = String(totalCards);
+    els.statPlayable.textContent = String(playable);
+    els.statNearPlayable.textContent = String(nearPlayable);
+    els.statUniquePrints.textContent = String(uniquePrints);
+    els.statSetsTouched.textContent = String(setsTouched);
+
+    renderGenBars(ownedGroups);
+    renderSetBars(ownedPrintings);
+    renderPriorityList(ownedGroups, els.priorityList);
+    renderPriorityList(ownedGroups, els.goalsPriorityList);
+    renderGoalsSetBars(ownedPrintings);
+  }
+
+  function renderGenBars(ownedGroups) {
+    // Count unique owned pokemon per generation
+    const counts = new Map();
+    for (const g of GEN_RANGES) counts.set(g.gen, { ...g, owned: 0, total: g.end - g.start + 1 });
+    let unknown = 0;
+    for (const g of ownedGroups) {
+      const gen = genForDex(g.dex);
+      if (gen) counts.get(gen.gen).owned += 1;
+      else unknown += 1;
+    }
+    const rows = [...counts.values()];
+    const max = Math.max(1, ...rows.map(r => r.total));
+    els.genBars.innerHTML = rows.map(r => {
+      const pct = Math.round((r.owned / r.total) * 100);
+      const barPct = Math.round((r.owned / max) * 100);
+      return `
+        <div class="bar-row">
+          <div class="bar-label" title="${esc(r.label)}">${esc(r.label)}</div>
+          <div class="bar-track"><div class="bar-fill ${pct >= 100 ? 'bar-fill-gold' : ''}" style="width:${barPct}%"></div></div>
+          <div class="bar-value">${r.owned}/${r.total}</div>
+        </div>`;
+    }).join('') + (unknown ? `<div class="help-text" style="margin:6px 0 0;">+ ${unknown} unknown-gen Pokémon</div>` : '');
+  }
+
+  function renderSetBars(ownedPrintings) {
+    const bySet = new Map();
+    for (const p of ownedPrintings) {
+      const id = p.set?.id || 'unknown';
+      const name = p.set?.name || id || 'Unknown set';
+      if (!bySet.has(id)) bySet.set(id, { id, name, count: 0, copies: 0, releaseDate: p.set?.releaseDate || '' });
+      const s = bySet.get(id);
+      s.count += 1;
+      s.copies += (Number(p.qty) || 0);
+    }
+    const rows = [...bySet.values()].sort((a,b) => b.count - a.count || b.copies - a.copies || a.name.localeCompare(b.name)).slice(0, 10);
+    if (!rows.length) {
+      els.setBars.innerHTML = '<div class="empty-note">Add cards to see your set breakdown.</div>';
+      return;
+    }
+    const max = Math.max(1, ...rows.map(r => r.count));
+    els.setBars.innerHTML = rows.map(r => {
+      const pct = Math.round((r.count / max) * 100);
+      return `
+        <div class="bar-row">
+          <div class="bar-label" title="${esc(r.name)}">${esc(r.name)}</div>
+          <div class="bar-track"><div class="bar-fill bar-fill-blue" style="width:${pct}%"></div></div>
+          <div class="bar-value">${r.count} cards</div>
+        </div>`;
+    }).join('');
+  }
+
+  function renderGoalsSetBars(ownedPrintings) {
+    if (!els.goalsSetBars) return;
+    const bySet = new Map();
+    for (const p of ownedPrintings) {
+      const id = p.set?.id || 'unknown';
+      const name = p.set?.name || id || 'Unknown set';
+      if (!bySet.has(id)) bySet.set(id, { id, name, count: 0, total: p.set?.cardCount?.total || p.set?.cardCount || null, releaseDate: p.set?.releaseDate || '' });
+      const s = bySet.get(id);
+      s.count += 1;
+      if (!s.total && p.set?.cardCount?.total) s.total = p.set.cardCount.total;
+    }
+    const rows = [...bySet.values()].sort((a,b) => b.count - a.count || a.name.localeCompare(b.name)).slice(0, 12);
+    if (!rows.length) {
+      els.goalsSetBars.innerHTML = '<div class="empty-note">No set data yet.</div>';
+      return;
+    }
+    els.goalsSetBars.innerHTML = rows.map(r => {
+      const total = Number(r.total) || 0;
+      const pct = total > 0 ? Math.min(100, Math.round((r.count / total) * 100)) : 100;
+      const value = total > 0 ? `${r.count}/${total}` : `${r.count} owned`;
+      return `
+        <div class="bar-row">
+          <div class="bar-label" title="${esc(r.name)}">${esc(r.name)}</div>
+          <div class="bar-track"><div class="bar-fill ${total > 0 && r.count >= total ? 'bar-fill-gold' : 'bar-fill-blue'}" style="width:${pct}%"></div></div>
+          <div class="bar-value">${value}</div>
+        </div>`;
+    }).join('');
+  }
+
+  function renderPriorityList(ownedGroups, container) {
+    if (!container) return;
+    const near = ownedGroups
+      .filter(g => !g.isPlayable && g.ownedVariantCount > 0)
+      .sort((a,b) => (b.ownedVariantCount - a.ownedVariantCount) || a.dex - b.dex || a.name.localeCompare(b.name))
+      .slice(0, 10);
+
+    if (!near.length) {
+      container.innerHTML = '<div class="empty-note">No near-playable Pokémon yet. Add cards in the Library.</div>';
+      return;
+    }
+
+    container.innerHTML = near.map(g => {
+      const need = Math.max(0, RULE_TARGETS.playableCards - g.ownedVariantCount);
+      const pct = Math.min(100, Math.round((g.ownedVariantCount / RULE_TARGETS.playableCards) * 100));
+      return `
+        <div class="priority-row">
+          <div class="priority-name"><span>${esc(padDex(g.dex !== 99999 ? g.dex : '---'))}</span>${esc(g.name)}</div>
+          <div class="priority-bar"><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>
+          <div class="priority-count">${g.ownedVariantCount}/4 • need ${need}</div>
+        </div>`;
+    }).join('');
+  }
+
+  function renderCollection() {
+    const groups = buildPokemonGroups().filter(g => g.ownedPrintingCount > 0 || g.printings.length > 0);
+    // Only show groups that have at least one owned printing in the "Collection" view
+    let ownedGroups = groups.filter(g => g.ownedPrintingCount > 0);
+
+    // Filter
+    const q = norm(ui.collectionQuery);
+    if (q) ownedGroups = ownedGroups.filter(g => norm(g.name).includes(q) || norm(g.label).includes(q) || String(g.dex) === q.replace('#',''));
+    if (ui.collectionFilter === 'near') ownedGroups = ownedGroups.filter(g => g.nearPlayable);
+    if (ui.collectionFilter === 'playable') ownedGroups = ownedGroups.filter(g => g.isPlayable);
+    if (ui.collectionFilter === 'missing') ownedGroups = ownedGroups.filter(g => g.mechVariants.some(v => !v.owned));
+
+    els.collectionCountLabel.textContent = `${ownedGroups.length} Pokémon`;
+
+    if (!ownedGroups.length) {
+      els.collectionList.innerHTML = '<div class="empty-note">No Pokémon match this view. Add cards in the <strong>Library</strong> tab, or clear your filter.</div>';
+      renderDetail(null);
+      return;
+    }
+
+    const sortMode = ui.collectionSort || 'evo-az';
+
+    if (sortMode === 'evo-az') {
+      const chainGroups = buildEvolutionChainGroups(ownedGroups);
+      els.collectionList.innerHTML = chainGroups.map(cg => renderChainGroup(cg)).join('');
+    } else {
+      const flat = sortGroupsFlat(ownedGroups, sortMode);
+      els.collectionList.innerHTML = `
+        <div class="evo-group">
+          <div class="evo-group-head">
+            <span>${sortMode === 'az' ? 'A — Z' : 'POKÉDEX NUMBER'}</span>
+            <span class="evo-group-count">${flat.length} Pokémon</span>
+          </div>
+          ${flat.map(g => renderPokeRow(g)).join('')}
+        </div>`;
+    }
+
+    // Wire row clicks
+    $$('.poke-row[data-key]', els.collectionList).forEach(row => {
+      row.addEventListener('click', () => {
+        ui.selectedKey = row.getAttribute('data-key');
+        $$('.poke-row.selected', els.collectionList).forEach(r => r.classList.remove('selected'));
+        row.classList.add('selected');
+        const groupsAll = buildPokemonGroups();
+        const g = groupsAll.find(x => x.key === ui.selectedKey);
+        renderDetail(g || null);
+      });
+    });
+
+    // Keep selection
+    if (ui.selectedKey) {
+      const sel = els.collectionList.querySelector(`.poke-row[data-key="${CSS.escape(ui.selectedKey)}"]`);
+      if (sel) sel.classList.add('selected');
+      const groupsAll = buildPokemonGroups();
+      const g = groupsAll.find(x => x.key === ui.selectedKey);
+      renderDetail(g || null);
+    } else {
+      renderDetail(null);
+    }
+  }
+
+  function renderChainGroup(cg) {
+    const count = cg.members.length;
+    return `
+      <div class="evo-group">
+        <div class="evo-group-head">
+          <span title="${esc(cg.label)}">${esc(cg.label)}</span>
+          <span class="evo-group-count">${count}</span>
+        </div>
+        ${cg.members.map(g => renderPokeRow(g)).join('')}
+      </div>`;
+  }
+
+  function renderPokeRow(g) {
+    const dexLabel = g.dex !== 99999 ? padDex(g.dex) : '—';
+    const thumb = spriteUrl(g.dex);
+    const imgHtml = thumb
+      ? `<img class="poke-row-thumb" src="${esc(thumb)}" alt="${esc(g.name)}" loading="lazy" />`
+      : (g.display?.image ? `<img class="poke-row-thumb" src="${esc(g.display.image)}" alt="${esc(g.name)}" loading="lazy" />` : `<div class="poke-row-thumb-empty">?</div>`);
+
+    let badge = '';
+    if (g.isPlayable) badge = '<span class="badge badge-playable">PLAYABLE</span>';
+    else if (g.nearPlayable) badge = `<span class="badge badge-partial">${g.ownedVariantCount}/4</span>`;
+    else badge = '<span class="badge badge-missing">0/4</span>';
+
+    const sub = `${g.ownedVariantCount}/${g.totalVariantCount} variants • ${g.totalCopies} cards`;
+
+    return `
+      <div class="poke-row ${ui.selectedKey === g.key ? 'selected' : ''}" data-key="${esc(g.key)}" role="button" tabindex="0">
+        ${imgHtml}
+        <div class="poke-row-main">
+          <div class="poke-row-name">${esc(g.name)}</div>
+          <div class="poke-row-sub">${esc(sub)}</div>
+        </div>
+        <div class="poke-row-right">
+          <span class="poke-row-dex">${esc(dexLabel)}</span>
+          ${badge}
+        </div>
+      </div>`;
+  }
+
+  function renderDetail(g) {
+    if (!g) {
+      els.detailDexNo.textContent = '---';
+      els.detailEmpty.classList.remove('hidden');
+      els.detailContent.classList.add('hidden');
+      return;
+    }
+
+    els.detailDexNo.textContent = g.dex !== 99999 ? padDex(g.dex) : '—';
+    els.detailEmpty.classList.add('hidden');
+    els.detailContent.classList.remove('hidden');
+
+    // Art
+    const art = spriteUrl(g.dex) || g.display?.image || '';
+    if (art) {
+      els.detailArt.src = art;
+      els.detailArt.alt = g.name;
+      els.detailArt.style.display = 'block';
+      els.detailArtEmpty.style.display = 'none';
+      els.detailArtEmpty.textContent = '';
+    } else {
+      els.detailArt.removeAttribute('src');
+      els.detailArt.style.display = 'none';
+      els.detailArtEmpty.style.display = 'flex';
+      els.detailArtEmpty.textContent = '?';
+    }
+
+    els.detailName.textContent = g.name;
+    const gen = genForDex(g.dex);
+    const metaParts = [];
+    if (g.dex !== 99999) metaParts.push(padDex(g.dex));
+    if (gen) metaParts.push(gen.label);
+    metaParts.push(`${g.ownedPrintingCount} owned printing${g.ownedPrintingCount === 1 ? '' : 's'}`);
+    els.detailMeta.textContent = metaParts.join(' • ');
+
+    // Types
+    const types = [...new Set(g.printings.flatMap(p => p.types || []))].filter(Boolean);
+    els.detailTypes.innerHTML = types.map(t => `<span class="type-pill ${esc(typeClass(t))}">${esc(t)}</span>`).join('');
+
+    // Progress
+    const owned = g.ownedVariantCount;
+    const target = RULE_TARGETS.playableCards;
+    const pct = Math.min(100, Math.round((owned / target) * 100));
+    els.detailProgressText.textContent = `${owned}/${target} cards`;
+    els.detailProgressFill.style.width = pct + '%';
+    els.detailProgressFill.classList.toggle('is-complete', g.isPlayable);
+    if (g.isPlayable) {
+      els.detailProgressState.className = 'badge badge-playable';
+      els.detailProgressState.textContent = 'PLAYABLE';
+    } else if (g.nearPlayable) {
+      els.detailProgressState.className = 'badge badge-partial';
+      els.detailProgressState.textContent = 'NEAR PLAYABLE';
+    } else {
+      els.detailProgressState.className = 'badge badge-missing';
+      els.detailProgressState.textContent = 'NOT PLAYABLE';
+    }
+
+    renderDetailEvo(g);
+    renderDetailVariants(g);
+    renderDetailPrintings(g);
+  }
+
+  function renderDetailEvo(g) {
+    const evo = getEvoDisplay(g.dex);
+    if (!evo) {
+      // Try to show basic info from card data
+      const evolveFrom = g.printings.find(p => p.evolveFrom)?.evolveFrom;
+      const stage = g.printings.find(p => p.stage)?.stage;
+      if (evolveFrom || stage) {
+        els.detailEvoChain.innerHTML = `
+          <div class="evo-node is-current">
+            <div class="evo-node-name">${esc(g.name)}</div>
+            <div class="evo-node-stage">${esc(stage || 'Pokémon')}</div>
+          </div>
+          <div class="help-text" style="margin:8px 0 0; width:100%;">${evolveFrom ? `Evolves from ${esc(evolveFrom)}.` : ''} Full chain data not loaded yet.</div>`;
+      } else {
+        els.detailEvoChain.innerHTML = '<div class="empty-note small">No evolution chain data available.</div>';
+      }
+      // Trigger async load
+      if (g.dex !== 99999 && !evoCache.byDex[g.dex]) {
+        fetchEvolutionForDex(g.dex).then(() => {
+          // re-render if still selected
+          if (ui.selectedKey === g.key) {
+            const groups = buildPokemonGroups();
+            const fresh = groups.find(x => x.key === g.key);
+            if (fresh) renderDetailEvo(fresh);
+          }
+        });
+      }
+      return;
+    }
+
+    const groups = buildPokemonGroups();
+    const ownedDexSet = new Set(groups.filter(x => x.ownedPrintingCount > 0).map(x => x.dex));
+
+    if (evo.type === 'divergent-root') {
+      // Show root, then each branch as a row
+      const root = evo.branches[0]?.[0];
+      const rootHtml = root ? renderEvoNode(root, g.dex, ownedDexSet) : '';
+      const branchRows = evo.branches.map(branch => {
+        // branch includes root at [0]; show rest
+        const rest = branch.slice(1);
+        if (!rest.length) return '';
+        return `
+          <div class="evo-branch-row">
+            <span class="evo-arrow">→</span>
+            ${rest.map((node, i) => `${i > 0 ? '<span class="evo-arrow">→</span>' : ''}${renderEvoNode(node, g.dex, ownedDexSet)}`).join('')}
+          </div>`;
+      }).join('');
+      els.detailEvoChain.innerHTML = `
+        <div class="evo-branch">
+          <div class="evo-branch-row">${rootHtml}</div>
+          ${branchRows}
+        </div>`;
+    } else {
+      const branch = evo.branch || [];
+      if (!branch.length) {
+        els.detailEvoChain.innerHTML = '<div class="empty-note small">No evolution chain data.</div>';
+        return;
+      }
+      els.detailEvoChain.innerHTML = branch.map((node, i) => {
+        return `${i > 0 ? '<span class="evo-arrow">→</span>' : ''}${renderEvoNode(node, g.dex, ownedDexSet)}`;
+      }).join('');
+    }
+  }
+
+  function renderEvoNode(node, currentDex, ownedDexSet) {
+    const isCurrent = Number(node.dex) === Number(currentDex);
+    const isOwned = ownedDexSet.has(Number(node.dex));
+    const img = spriteUrl(node.dex);
+    const stage = ''; // PokeAPI doesn't give stage label here; keep simple
+    return `
+      <button type="button" class="evo-node ${isCurrent ? 'is-current' : ''} ${isOwned ? 'is-owned' : ''}" data-evo-dex="${esc(node.dex || '')}" title="${esc(node.name)}">
+        ${img ? `<img class="evo-node-img" src="${esc(img)}" alt="${esc(node.name)}" loading="lazy" />` : `<div class="evo-node-img"></div>`}
+        <div class="evo-node-name">${esc(node.name)}</div>
+        ${stage ? `<div class="evo-node-stage">${esc(stage)}</div>` : ''}
+      </button>`;
+  }
+
+  function renderDetailVariants(g) {
+    if (!g.mechVariants.length) {
+      els.detailVariants.innerHTML = '<div class="empty-note small">No variants.</div>';
+      return;
+    }
+    els.detailVariants.innerHTML = g.mechVariants.map(v => {
+      const owned = v.owned;
+      const img = v.display?.image || '';
+      return `
+        <div class="variant-row ${owned ? 'is-owned' : ''}">
+          ${img ? `<img class="variant-thumb" src="${esc(img)}" alt="" loading="lazy" />` : `<div class="variant-thumb"></div>`}
+          <div class="variant-main">
+            <div class="variant-title">${esc(v.summary)}</div>
+            <div class="variant-sub">${v.printings.length} printing${v.printings.length === 1 ? '' : 's'} • ${owned ? `${v.totalCopies} cop${v.totalCopies === 1 ? 'y' : 'ies'} owned` : 'not owned'}</div>
+          </div>
+          <div class="variant-actions">
+            ${owned ? '<span class="badge badge-owned">OWNED</span>' : '<span class="badge badge-missing">MISSING</span>'}
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  function renderDetailPrintings(g) {
+    if (!g.printings.length) {
+      els.detailPrintings.innerHTML = '<div class="empty-note small">No printings.</div>';
+      return;
+    }
+    // Show owned first, then unowned
+    const sorted = [...g.printings].sort((a,b) => {
+      const ao = isOwnedPrinting(a) ? 0 : 1;
+      const bo = isOwnedPrinting(b) ? 0 : 1;
+      if (ao !== bo) return ao - bo;
+      return String(a.set?.releaseDate || '').localeCompare(String(b.set?.releaseDate || ''));
+    });
+    els.detailPrintings.innerHTML = sorted.map(p => {
+      const owned = isOwnedPrinting(p);
+      const info = setLabel(p);
+      const img = cardImage(p);
+      return `
+        <div class="printing-row ${owned ? 'is-owned' : ''}">
+          ${img ? `<img class="variant-thumb" src="${esc(img)}" alt="" loading="lazy" />` : `<div class="variant-thumb"></div>`}
+          <div class="variant-main">
+            <div class="variant-title">${esc(info.setName)} <span style="color:#6a6658;">#${esc(info.localId)}</span></div>
+            <div class="variant-sub">${esc(info.year)} • ${esc(p.rarity || '—')} • ${esc(p.lang || 'en').toUpperCase()} • ${esc(p.id)}</div>
+          </div>
+          <div class="variant-actions">
+            ${owned ? `
+              <span class="badge badge-owned">x${Number(p.qty)||1}</span>
+              <button class="mini-btn" data-action="qty-dec" data-id="${esc(p.id)}">-1</button>
+              <button class="mini-btn" data-action="qty-inc" data-id="${esc(p.id)}">+1</button>
+              <button class="mini-btn danger" data-action="remove-printing" data-id="${esc(p.id)}">REMOVE</button>
+            ` : `
+              <button class="mini-btn primary" data-action="add-printing" data-id="${esc(p.id)}" data-lang="${esc(p.lang||'en')}">ADD</button>
+            `}
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  // -------------------- NAV / TABS --------------------
+  function showTab(tab) {
+    ui.tab = tab;
+    $$('.dex-tab').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-tab') === tab);
+    });
+    $$('.dex-panel').forEach(panel => {
+      panel.classList.toggle('hidden', panel.id !== `panel-${tab}`);
+    });
+    // render on demand
+    if (tab === 'overview') renderOverview();
+    if (tab === 'collection') renderCollection();
+    if (tab === 'goals') { renderGoals(); renderOverview(); }
+    if (tab === 'library') { /* no-op */ }
+  }
+
+  function bindTabs() {
+    $$('.dex-tab').forEach(btn => {
+      btn.addEventListener('click', () => showTab(btn.getAttribute('data-tab')));
+    });
+  }
+
+  // -------------------- LOGIN --------------------
+  function isLoggedIn() {
+    return localStorage.getItem(SESSION_KEY) === '1';
+  }
+  function setLoggedIn(v) {
+    if (v) localStorage.setItem(SESSION_KEY, '1');
+    else localStorage.removeItem(SESSION_KEY);
+  }
+
+  function showApp() {
+    els.loginScene.classList.add('hidden');
+    els.dexScene.classList.remove('hidden');
+    els.dexUserLabel.textContent = `// ${LOGIN_USER.toUpperCase()}`;
+    startClock();
+    showTab(ui.tab || 'overview');
+    // preload evo data for owned pokemon in background
+    preloadOwnedEvolution();
+  }
+
+  function showLogin() {
+    stopCamera();
+    els.dexScene.classList.add('hidden');
+    els.loginScene.classList.remove('hidden');
+    els.loginForm.reset();
+    els.loginError.textContent = '';
+    els.pokedexClosed.classList.remove('pokedex-opening');
+  }
+
+  async function handleLogin(e) {
+    e.preventDefault();
+    const user = String(els.loginUser.value || '').trim().toLowerCase();
+    const pass = String(els.loginPass.value || '');
+    if (user === LOGIN_USER && pass === LOGIN_PASS) {
+      els.loginError.textContent = '';
+      setLoggedIn(true);
+      // Animate the closed pokedex opening
+      els.pokedexClosed.classList.add('pokedex-opening');
+      await wait(520);
+      showApp();
+    } else {
+      els.loginError.textContent = 'ACCESS DENIED. Check trainer ID and access code.';
+      // small shake
+      els.pokedexClosed.style.animation = 'none';
+      els.pokedexClosed.offsetHeight; // reflow
+      els.pokedexClosed.style.animation = '';
+    }
+  }
+
+  function handleLogout() {
+    setLoggedIn(false);
+    showLogin();
+  }
+
+  function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+  // -------------------- CLOCK --------------------
+  let clockTimer = null;
+  function startClock() {
+    stopClock();
+    const tick = () => {
+      const d = new Date();
+      const hh = String(d.getHours()).padStart(2,'0');
+      const mm = String(d.getMinutes()).padStart(2,'0');
+      els.dexClock.textContent = `${hh}:${mm}`;
+    };
+    tick();
+    clockTimer = setInterval(tick, 15000);
+  }
+  function stopClock() { if (clockTimer) { clearInterval(clockTimer); clockTimer = null; } }
+
+  // -------------------- COLLECTION CONTROLS --------------------
+  function bindCollectionControls() {
+    els.collectionFilterInput.addEventListener('input', debounce((e) => {
+      ui.collectionQuery = e.target.value || '';
+      renderCollection();
+    }, 180));
+    els.collectionFilterSelect.addEventListener('change', (e) => {
+      ui.collectionFilter = e.target.value;
+      renderCollection();
+    });
+    els.collectionSortSelect.addEventListener('change', (e) => {
+      ui.collectionSort = e.target.value;
+      renderCollection();
+    });
+  }
+
+  // -------------------- DETAIL ACTIONS --------------------
+  function bindDetailActions() {
+    // Event delegation for printing actions and evo node clicks
+    document.addEventListener('click', async (e) => {
+      const actionBtn = e.target.closest('[data-action]');
+      if (actionBtn) {
+        const action = actionBtn.getAttribute('data-action');
+        const id = actionBtn.getAttribute('data-id');
+        const lang = actionBtn.getAttribute('data-lang') || 'en';
+        if (action === 'qty-inc') { adjustQty(id, 1); refreshAfterChange(); }
+        else if (action === 'qty-dec') { adjustQty(id, -1); refreshAfterChange(); }
+        else if (action === 'remove-printing') { removePrinting(id); refreshAfterChange(); }
+        else if (action === 'add-printing') {
+          try {
+            actionBtn.disabled = true;
+            await addPrintingById(id, lang, 'manual');
+            refreshAfterChange();
+          } catch (err) {
+            alert('Could not add card: ' + (err.message || err));
+          } finally { actionBtn.disabled = false; }
+        }
+        else if (action === 'lib-add') {
+          // handled in library
+        }
+        return;
+      }
+
+      const evoNode = e.target.closest('.evo-node[data-evo-dex]');
+      if (evoNode) {
+        const dex = Number(evoNode.getAttribute('data-evo-dex'));
+        if (!Number.isFinite(dex) || dex <= 0) return;
+        // Find this pokemon in collection
+        const groups = buildPokemonGroups();
+        const target = groups.find(g => g.dex === dex);
+        if (target) {
+          ui.selectedKey = target.key;
+          showTab('collection');
+          // scroll to row
+          requestAnimationFrame(() => {
+            const row = els.collectionList.querySelector(`.poke-row[data-key="${CSS.escape(target.key)}"]`);
+            if (row) { row.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+          });
+        } else {
+          // Not in collection - offer to search it in library
+          const name = evoNode.getAttribute('title') || '';
+          if (name) {
+            showTab('library');
+            els.librarySearchInput.value = name;
+            runLibrarySearch();
+          }
+        }
+      }
+    });
+  }
+
+  function refreshAfterChange() {
+    renderOverview();
+    if (ui.tab === 'collection') renderCollection();
+    else if (ui.tab === 'goals') { renderGoals(); }
+    else {
+      // still refresh detail if visible
+      if (ui.selectedKey) {
+        const g = buildPokemonGroups().find(x => x.key === ui.selectedKey);
+        if (g) renderDetail(g);
+      }
+    }
+  }
+
+  // -------------------- LIBRARY: SEARCH --------------------
+  async function runLibrarySearch() {
+    const name = String(els.librarySearchInput.value || '').trim();
+    const lang = els.libraryLangSelect.value || 'en';
+    if (!name) { els.librarySearchStatus.textContent = 'Enter a Pokémon name to search.'; return; }
+    els.librarySearchStatus.textContent = `Searching ${lang.toUpperCase()} cards for "${name}"...`;
+    els.libraryResults.innerHTML = '';
+    try {
+      const results = await searchCardsByName(name, lang);
+      const list = Array.isArray(results) ? results : [];
+      if (!list.length) {
+        els.librarySearchStatus.textContent = `No cards found for "${name}" (${lang.toUpperCase()}). Try another language or spelling.`;
+        return;
+      }
+      const limited = list.slice(0, 60);
+      els.librarySearchStatus.textContent = `Found ${list.length} card(s). Loading details for ${limited.length}...`;
+      const details = await mapLimit(limited, 6, async (c) => {
+        try { return await getCardDetail(c.id, lang); } catch { return { ...c, _partial: true }; }
+      });
+      // Cache details in store as catalog entries? No - only store when added. But we need them for display.
+      // Render results grouped by pokemon
+      renderLibraryResults(details, lang, list.length);
+      els.librarySearchStatus.textContent = `Showing ${details.length} of ${list.length} result(s) (${lang.toUpperCase()}). Click ADD to mark a card as owned.`;
+    } catch (err) {
+      console.error(err);
+      els.librarySearchStatus.textContent = `Search failed: ${err.message || err}`;
+    }
+  }
+
+  function renderLibraryResults(details, lang, totalCount) {
+    // Group by pokemon (dex/name)
+    const byPokemon = new Map();
+    for (const d of details) {
+      const key = (Array.isArray(d.dexId) && d.dexId[0]) ? `dex:${d.dexId[0]}` : `name:${norm(d.name)}`;
+      if (!byPokemon.has(key)) byPokemon.set(key, { key, name: d.name || 'Unknown', dex: (Array.isArray(d.dexId) && d.dexId[0]) || 99999, cards: [] });
+      byPokemon.get(key).cards.push(d);
+    }
+    const groups = [...byPokemon.values()].sort((a,b) => a.dex - b.dex || a.name.localeCompare(b.name));
+
+    els.libraryResults.innerHTML = groups.map(g => {
+      const dexLabel = g.dex !== 99999 ? padDex(g.dex) : '';
+      return `
+        <div class="search-pokemon-group">
+          <div class="search-pokemon-head">
+            <div>
+              <div class="search-pokemon-name">${esc(g.name)} <span style="color:#6a6658;font-weight:700;">${esc(dexLabel)}</span></div>
+              <div class="search-pokemon-sub">${g.cards.length} printing${g.cards.length === 1 ? '' : 's'} found</div>
+            </div>
+          </div>
+          <div class="search-printings">
+            ${g.cards.map(card => renderLibraryCardRow(card, lang)).join('')}
+          </div>
+        </div>`;
+    }).join('');
+
+    // Wire add buttons
+    $$('.lib-add-btn', els.libraryResults).forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-id');
+        const cardLang = btn.getAttribute('data-lang') || lang;
+        btn.disabled = true;
+        btn.textContent = '...';
+        try {
+          await addPrintingById(id, cardLang, 'library');
+          btn.textContent = 'ADDED';
+          btn.classList.remove('primary');
+          refreshAfterChange();
+          // update row style
+          const row = btn.closest('.search-printing-row');
+          if (row) row.classList.add('in-collection');
+        } catch (err) {
+          console.error(err);
+          btn.textContent = 'ERR';
+          btn.disabled = false;
+          setTimeout(() => { btn.textContent = 'ADD'; }, 1200);
+        }
+      });
+    });
+  }
+
+  function renderLibraryCardRow(card, lang) {
+    const id = card.id;
+    const inCollection = !!(store.printings[id] && isOwnedPrinting(store.printings[id]));
+    const setInfo = card.set || {};
+    const img = card.image ? `${card.image}/low.webp` : (setInfo.id && card.localId ? `https://assets.tcgdex.net/${lang}/${setInfo.id}/${card.localId}/low.webp` : '');
+    const year = setInfo.releaseDate ? String(setInfo.releaseDate).slice(0,4) : '';
+    const mech = mechanicSummary(card);
+    return `
+      <div class="search-printing-row ${inCollection ? 'in-collection' : ''}">
+        ${img ? `<img class="search-card-img" src="${esc(img)}" alt="" loading="lazy" />` : `<div class="search-card-img"></div>`}
+        <div class="search-card-meta">
+          <div class="search-card-title">${esc(setInfo.name || setInfo.id || 'Set')} #${esc(card.localId || '?')}</div>
+          <div class="search-card-sub">${esc(year)} • ${esc(card.rarity || '—')} • ${esc(mech).slice(0, 80)}</div>
+        </div>
+        <div class="search-card-actions">
+          ${inCollection ? '<span class="badge badge-owned">OWNED</span>' : ''}
+          <button class="mini-btn primary lib-add-btn" data-id="${esc(id)}" data-lang="${esc(lang)}">${inCollection ? 'ADD +1' : 'ADD'}</button>
+        </div>
+      </div>`;
+  }
+
+  async function mapLimit(items, limit, fn) {
+    const out = [];
+    let i = 0;
+    const workers = Array.from({ length: Math.max(1, limit) }, async () => {
+      while (i < items.length) {
+        const idx = i++;
+        out[idx] = await fn(items[idx], idx);
+      }
+    });
+    await Promise.all(workers);
+    return out;
+  }
+
+  // -------------------- LIBRARY: MANUAL ADD --------------------
+  async function runManualAdd() {
+    const setId = String(els.manualSetInput.value || '').trim().toLowerCase();
+    const num = String(els.manualNumInput.value || '').trim();
+    const lang = els.manualLangSelect.value || 'en';
+    if (!setId || !num) { els.manualAddStatus.textContent = 'Enter both set ID and card number.'; return; }
+    const cardId = `${setId}-${num}`;
+    els.manualAddStatus.textContent = `Looking up ${cardId} (${lang.toUpperCase()})...`;
+    try {
+      const p = await addPrintingById(cardId, lang, 'manual');
+      els.manualAddStatus.textContent = `Added: ${p.name} (${p.set?.name || setId} #${p.localId}) [${lang.toUpperCase()}]`;
+      els.manualNumInput.value = '';
+      refreshAfterChange();
+    } catch (err) {
+      console.error(err);
+      // Try English fallback if non-en failed
+      if (lang !== 'en') {
+        try {
+          els.manualAddStatus.textContent = `Not found in ${lang.toUpperCase()}, trying EN...`;
+          const p = await addPrintingById(cardId, 'en', 'manual');
+          els.manualAddStatus.textContent = `Added (EN): ${p.name} (${p.set?.name || setId} #${p.localId})`;
+          els.manualNumInput.value = '';
+          refreshAfterChange();
+          return;
+        } catch (_) { /* fall through */ }
+      }
+      els.manualAddStatus.textContent = `Could not find card "${cardId}". Check set ID and number.`;
+    }
+  }
+
+  // -------------------- LIBRARY: SET BROWSE --------------------
+  async function runSetBrowse() {
+    const setId = String(els.setBrowseInput.value || '').trim().toLowerCase();
+    const lang = els.setBrowseLangSelect.value || 'en';
+    if (!setId) { els.setBrowseStatus.textContent = 'Enter a set ID.'; return; }
+    els.setBrowseStatus.textContent = `Loading set ${setId} (${lang.toUpperCase()})...`;
+    els.setBrowseResults.innerHTML = '';
+    try {
+      const setData = await getSet(setId, lang);
+      const cards = Array.isArray(setData.cards) ? setData.cards : [];
+      if (!cards.length) {
+        els.setBrowseStatus.textContent = `Set "${setId}" loaded but has no cards.`;
+        return;
+      }
+      // Count owned
+      const ownedCount = cards.filter(c => store.printings[c.id] && isOwnedPrinting(store.printings[c.id])).length;
+      const total = setData.cardCount?.total || cards.length;
+      els.setBrowseStatus.textContent = '';
+
+      els.setBrowseResults.innerHTML = `
+        <div class="set-browse-header">
+          <div>
+            <div class="set-browse-name">${esc(setData.name || setId)} <span style="color:#6a6658;font-weight:700;">(${esc(setId)})</span></div>
+            <div class="search-pokemon-sub">${esc(String(setData.releaseDate || '').slice(0,4) || '')} • ${cards.length} cards</div>
+          </div>
+          <div class="set-browse-progress">${ownedCount}/${total} owned</div>
+        </div>
+        ${cards.map(card => renderSetBrowseRow(card, lang, setData)).join('')}
+      `;
+
+      $$('.set-add-btn', els.setBrowseResults).forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const id = btn.getAttribute('data-id');
+          const cardLang = btn.getAttribute('data-lang') || lang;
+          btn.disabled = true;
+          btn.textContent = '...';
+          try {
+            await addPrintingById(id, cardLang, 'set-browse');
+            btn.textContent = 'ADDED';
+            btn.classList.remove('primary');
+            const row = btn.closest('.search-printing-row');
+            if (row) row.classList.add('in-collection');
+            refreshAfterChange();
+          } catch (err) {
+            console.error(err);
+            btn.textContent = 'ERR';
+            btn.disabled = false;
+          }
+        });
+      });
+    } catch (err) {
+      console.error(err);
+      els.setBrowseStatus.textContent = `Could not load set "${setId}": ${err.message || err}`;
+    }
+  }
+
+  function renderSetBrowseRow(card, lang, setData) {
+    const id = card.id;
+    const inCollection = !!(store.printings[id] && isOwnedPrinting(store.printings[id]));
+    const img = card.image ? `${card.image}/low.webp` : '';
+    return `
+      <div class="search-printing-row ${inCollection ? 'in-collection' : ''}">
+        ${img ? `<img class="search-card-img" src="${esc(img)}" alt="" loading="lazy" />` : `<div class="search-card-img"></div>`}
+        <div class="search-card-meta">
+          <div class="search-card-title">#${esc(card.localId || '?')} ${esc(card.name || '')}</div>
+          <div class="search-card-sub">${esc(setData.name || '')} • ${esc(card.rarity || '—')}</div>
+        </div>
+        <div class="search-card-actions">
+          ${inCollection ? '<span class="badge badge-owned">OWNED</span>' : ''}
+          <button class="mini-btn primary set-add-btn" data-id="${esc(id)}" data-lang="${esc(lang)}">${inCollection ? 'ADD +1' : 'ADD'}</button>
+        </div>
+      </div>`;
+  }
+
+  function bindLibrary() {
+    els.librarySearchBtn.addEventListener('click', runLibrarySearch);
+    els.librarySearchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runLibrarySearch(); });
+    els.manualAddBtn.addEventListener('click', runManualAdd);
+    els.manualNumInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runManualAdd(); });
+    els.setBrowseBtn.addEventListener('click', runSetBrowse);
+    els.setBrowseInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runSetBrowse(); });
+  }
+
+  // -------------------- GOALS --------------------
+  function bindGoals() {
+    els.goalTypeSelect.addEventListener('change', () => {
+      const t = els.goalTypeSelect.value;
+      els.goalGenSelect.classList.toggle('hidden', t !== 'generation');
+      els.goalSetInput.classList.toggle('hidden', t !== 'set');
+      els.goalCustomName.classList.toggle('hidden', t !== 'custom');
+      els.goalCustomTarget.classList.toggle('hidden', t !== 'custom');
+    });
+
+    els.goalAddBtn.addEventListener('click', async () => {
+      const type = els.goalTypeSelect.value;
+      try {
+        if (type === 'generation') {
+          const gen = Number(els.goalGenSelect.value);
+          const gdef = GEN_RANGES.find(x => x.gen === gen);
+          if (!gdef) return;
+          // avoid duplicate
+          if (store.goals.some(g => g.type === 'generation' && g.gen === gen)) {
+            els.goalStatus.textContent = `Goal for ${gdef.label} already exists.`;
+            return;
+          }
+          store.goals.push({
+            id: uid(), type: 'generation', gen,
+            name: `${gdef.label} - Complete Generation`,
+            target: gdef.end - gdef.start + 1,
+            createdAt: now(),
+          });
+          saveStore();
+          els.goalStatus.textContent = `Added goal: ${gdef.label}.`;
+          renderGoals();
+        } else if (type === 'set') {
+          const setId = String(els.goalSetInput.value || '').trim().toLowerCase();
+          if (!setId) { els.goalStatus.textContent = 'Enter a set ID.'; return; }
+          if (store.goals.some(g => g.type === 'set' && g.setId === setId)) {
+            els.goalStatus.textContent = `Goal for set "${setId}" already exists.`;
+            return;
+          }
+          els.goalStatus.textContent = `Loading set ${setId}...`;
+          let setData = null;
+          try { setData = await getSet(setId, 'en'); } catch { /* ignore */ }
+          const total = setData?.cardCount?.total || setData?.cardCount?.official || (Array.isArray(setData?.cards) ? setData.cards.length : 0) || 0;
+          const name = setData?.name || setId.toUpperCase();
+          store.goals.push({
+            id: uid(), type: 'set', setId,
+            name: `${name} - Master Set`,
+            target: total || 1,
+            setName: name,
+            createdAt: now(),
+          });
+          saveStore();
+          els.goalStatus.textContent = `Added goal: ${name} master set.`;
+          els.goalSetInput.value = '';
+          renderGoals();
+        } else if (type === 'custom') {
+          const name = String(els.goalCustomName.value || '').trim();
+          const target = Math.max(1, Number(els.goalCustomTarget.value) || 0);
+          if (!name) { els.goalStatus.textContent = 'Enter a goal name.'; return; }
+          store.goals.push({ id: uid(), type: 'custom', name, target, createdAt: now() });
+          saveStore();
+          els.goalStatus.textContent = `Added goal: ${name}.`;
+          els.goalCustomName.value = '';
+          els.goalCustomTarget.value = '';
+          renderGoals();
+        }
+      } catch (err) {
+        console.error(err);
+        els.goalStatus.textContent = `Could not add goal: ${err.message || err}`;
+      }
+    });
+  }
+
+  function computeGoalProgress(goal) {
+    const groups = buildPokemonGroups().filter(g => g.ownedPrintingCount > 0);
+    const ownedPrintings = getOwnedPrintings();
+
+    if (goal.type === 'generation') {
+      const genDef = GEN_RANGES.find(x => x.gen === goal.gen);
+      if (!genDef) return { current: 0, target: goal.target || 1, pct: 0, label: 'Unknown generation' };
+      const owned = groups.filter(g => g.dex >= genDef.start && g.dex <= genDef.end).length;
+      const target = genDef.end - genDef.start + 1;
+      return { current: owned, target, pct: Math.min(100, Math.round((owned / target) * 100)), label: `${owned} of ${target} Pokémon owned` };
+    }
+    if (goal.type === 'set') {
+      const setId = String(goal.setId || '').toLowerCase();
+      const owned = ownedPrintings.filter(p => String(p.set?.id || '').toLowerCase() === setId).length;
+      const target = Math.max(1, Number(goal.target) || 1);
+      return { current: owned, target, pct: Math.min(100, Math.round((owned / target) * 100)), label: `${owned} of ${target} printings owned` };
+    }
+    if (goal.type === 'custom') {
+      // Custom goals: current is manually not tracked; we use owned unique pokemon as a simple fallback? No, better let user see target.
+      // We'll count total owned unique pokemon as a generic progress if name hints? No, don't guess.
+      // Store current on goal if present.
+      const current = Math.max(0, Number(goal.current) || 0);
+      const target = Math.max(1, Number(goal.target) || 1);
+      return { current, target, pct: Math.min(100, Math.round((current / target) * 100)), label: `${current} of ${target}` };
+    }
+    return { current: 0, target: 1, pct: 0, label: '' };
+  }
+
+  function renderGoals() {
+    const goals = store.goals || [];
+    if (!goals.length) {
+      els.goalsList.innerHTML = '<div class="empty-note">No goals yet. Add a generation, set, or custom goal above to start tracking.</div>';
+      return;
+    }
+    els.goalsList.innerHTML = goals.map(goal => {
+      const prog = computeGoalProgress(goal);
+      const complete = prog.current >= prog.target;
+      return `
+        <div class="goal-card ${complete ? 'is-complete' : ''}">
+          <div class="goal-card-head">
+            <div>
+              <div class="goal-card-title">${esc(goal.name || 'Goal')}</div>
+              <div class="goal-card-sub">${esc(prog.label)}</div>
+            </div>
+            <div class="goal-card-actions">
+              ${goal.type === 'custom' ? `
+                <button class="mini-btn" data-goal-action="dec" data-goal-id="${esc(goal.id)}">-1</button>
+                <button class="mini-btn" data-goal-action="inc" data-goal-id="${esc(goal.id)}">+1</button>
+              ` : ''}
+              <button class="mini-btn danger" data-goal-action="delete" data-goal-id="${esc(goal.id)}">DELETE</button>
+            </div>
+          </div>
+          <div class="goal-progress-row">
+            <div class="progress-bar"><div class="progress-bar-fill ${complete ? 'is-complete' : ''}" style="width:${prog.pct}%"></div></div>
+            <div class="goal-progress-num">${prog.current}/${prog.target}</div>
+          </div>
+          ${complete ? '<div class="goal-complete-banner">★ GOAL COMPLETE!</div>' : ''}
+        </div>`;
+    }).join('');
+
+    // Wire goal actions
+    $$('[data-goal-action]', els.goalsList).forEach(btn => {
+      btn.addEventListener('click', () => {
+        const action = btn.getAttribute('data-goal-action');
+        const id = btn.getAttribute('data-goal-id');
+        const idx = store.goals.findIndex(g => g.id === id);
+        if (idx < 0) return;
+        if (action === 'delete') {
+          store.goals.splice(idx, 1);
+          saveStore();
+          renderGoals();
+        } else if (action === 'inc') {
+          store.goals[idx].current = Math.max(0, Number(store.goals[idx].current) || 0) + 1;
+          saveStore();
+          renderGoals();
+        } else if (action === 'dec') {
+          store.goals[idx].current = Math.max(0, (Number(store.goals[idx].current) || 0) - 1);
+          saveStore();
+          renderGoals();
+        }
+      });
+    });
+  }
+
+  // -------------------- SCANNER --------------------
+  function openScanner() {
+    els.scannerDrawer.classList.remove('hidden');
+    els.scannerDrawer.setAttribute('aria-hidden', 'false');
+    // scroll into view
+    els.scannerDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+  function closeScanner() {
+    stopCamera();
+    els.scannerDrawer.classList.add('hidden');
+    els.scannerDrawer.setAttribute('aria-hidden', 'true');
+  }
+  function toggleScanner() {
+    if (els.scannerDrawer.classList.contains('hidden')) openScanner();
+    else closeScanner();
+  }
+
+  async function startCamera() {
+    if (ui.scanStream) return;
+    try {
+      els.scanStatusBadge.textContent = 'STARTING...';
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        audio: false
+      });
+      ui.scanStream = stream;
+      els.scanVideo.srcObject = stream;
+      await els.scanVideo.play();
+      els.scanStatusBadge.textContent = 'CAMERA READY';
+      els.scanStartBtn.disabled = true;
+      els.scanCaptureBtn.disabled = false;
+      els.scanStopBtn.disabled = false;
+      setScanStatus('Camera ready. Point at a card and press CAPTURE.');
+    } catch (err) {
+      console.error(err);
+      els.scanStatusBadge.textContent = 'CAMERA ERROR';
+      setScanStatus('Could not access camera: ' + (err.message || err) + '. You can still use manual entry.');
+    }
+  }
+
+  function stopCamera() {
+    if (ui.scanStream) {
+      ui.scanStream.getTracks().forEach(t => t.stop());
+      ui.scanStream = null;
+    }
+    if (els.scanVideo) els.scanVideo.srcObject = null;
+    if (els.scanStatusBadge) els.scanStatusBadge.textContent = 'CAMERA OFF';
+    if (els.scanStartBtn) els.scanStartBtn.disabled = false;
+    if (els.scanCaptureBtn) els.scanCaptureBtn.disabled = true;
+    if (els.scanStopBtn) els.scanStopBtn.disabled = true;
+  }
+
+  function setScanStatus(msg) { els.scanStatus.textContent = msg || ''; }
+
+  function captureFrame() {
+    const video = els.scanVideo;
+    if (!video || !video.videoWidth) return null;
+    const canvas = els.scanCanvas;
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, w, h);
+    return canvas.toDataURL('image/jpeg', 0.9);
+  }
+
+  function extractCardHints(text) {
+    const raw = String(text || '');
+    const cleaned = raw.replace(/\r/g, '\n');
+    const lines = cleaned.split('\n').map(s => s.trim()).filter(Boolean);
+    const joined = lines.join(' ');
+
+    // Look for set-number patterns like "sv2a 001/165", "SV4a-123/190", "base1 58/102"
+    const patterns = [
+      /\b([a-zA-Z]{1,5}\d{0,3}[a-zA-Z]?)\s*[- ]\s*(\d{1,3})\s*\/\s*(\d{1,3})\b/,
+      /\b([a-zA-Z]{1,5}\d{0,3}[a-zA-Z]?)\s*[- ]\s*(\d{1,3})\b/,
+      /\b(\d{2,3})\s*\/\s*([A-Z]{1,5}\d{0,3})\b/i,
+    ];
+
+    let setId = null;
+    let localId = null;
+    for (const pat of patterns) {
+      const m = joined.match(pat);
+      if (m) {
+        // Heuristic: determine which group is setId vs number
+        if (/^\d+$/.test(m[1]) && /[a-zA-Z]/.test(m[2])) {
+          localId = m[1];
+          setId = m[2].toLowerCase();
+        } else {
+          setId = m[1].toLowerCase();
+          localId = m[2];
+        }
+        break;
+      }
+    }
+
+    // Try to find a name-like line (latin letters, reasonable length)
+    let nameGuess = null;
+    for (const line of lines) {
+      // skip lines that are mostly numbers/symbols
+      const letters = (line.match(/[a-zA-Z가-힣ぁ-んァ-ン一-龯]/g) || []).length;
+      const digits = (line.match(/\d/g) || []).length;
+      if (letters >= 3 && letters >= digits && line.length <= 40) {
+        // Avoid common non-name words
+        if (/^(hp|stage|basic|trainer|energy|illus|weakness|resistance|retreat)$/i.test(line)) continue;
+        nameGuess = line;
+        break;
+      }
+    }
+
+    return { raw, lines, setId, localId, nameGuess };
+  }
+
+  async function runScanCapture() {
+    if (ui.scanBusy) return;
+    const imgData = captureFrame();
+    if (!imgData) { setScanStatus('Camera not ready.'); return; }
+    ui.scanBusy = true;
+    els.scanCaptureBtn.disabled = true;
+    const ocrLang = els.scanLangSelect.value || 'eng';
+    const dbLang = els.scanApiLangSelect.value || 'en';
+    setScanStatus(`Scanning (${ocrLang})...`);
+    try {
+      if (!window.Tesseract) throw new Error('Tesseract not loaded.');
+      const result = await Tesseract.recognize(imgData, ocrLang, {
+        logger: m => { if (m.status) setScanStatus(`OCR: ${m.status} ${m.progress ? Math.round(m.progress*100)+'%' : ''}`); }
+      });
+      const text = result?.data?.text || '';
+      const hints = extractCardHints(text);
+      await handleScanResult({ imgData, text, hints, dbLang });
+    } catch (err) {
+      console.error(err);
+      setScanStatus('Scan failed: ' + (err.message || err));
+      addScanLog({ status: 'warn', title: 'Scan failed', text: String(err.message || err), imgData });
+    } finally {
+      ui.scanBusy = false;
+      els.scanCaptureBtn.disabled = false;
+    }
+  }
+
+  async function handleScanResult({ imgData, text, hints, dbLang }) {
+    // 1) If we found set+number, try direct resolve (best for non-English cards)
+    if (hints.setId && hints.localId) {
+      const cardId = `${hints.setId}-${hints.localId}`;
+      setScanStatus(`Found ${cardId}. Resolving...`);
+      try {
+        const p = await addPrintingById(cardId, dbLang, 'scan');
+        addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || hints.setId} #${p.localId} (${dbLang.toUpperCase()})`, imgData });
+        setScanStatus(`Added ${p.name} (${cardId}).`);
+        refreshAfterChange();
+        return;
+      } catch (err) {
+        // try english fallback
+        if (dbLang !== 'en') {
+          try {
+            const p = await addPrintingById(cardId, 'en', 'scan');
+            addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || hints.setId} #${p.localId} (EN fallback)`, imgData });
+            setScanStatus(`Added ${p.name} (${cardId}) via EN fallback.`);
+            refreshAfterChange();
+            return;
+          } catch (_) { /* continue */ }
+        }
+        addScanLog({ status: 'warn', title: `Found ${cardId} but could not resolve`, text: 'Try manual add or different DB language.', imgData });
+        setScanStatus(`OCR found ${cardId} but lookup failed. Try manual add.`);
+        // fall through to name guess
+      }
+    }
+
+    // 2) Try name guess search
+    if (hints.nameGuess) {
+      setScanStatus(`Searching by name: "${hints.nameGuess}"...`);
+      try {
+        const results = await searchCardsByName(hints.nameGuess, dbLang);
+        const list = Array.isArray(results) ? results : [];
+        if (list.length === 1) {
+          const p = await addPrintingById(list[0].id, dbLang, 'scan-name');
+          addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `Matched by name "${hints.nameGuess}"`, imgData });
+          setScanStatus(`Added ${p.name} (name match).`);
+          refreshAfterChange();
+          return;
+        } else if (list.length > 1) {
+          addScanLog({ status: 'info', title: `Name match: "${hints.nameGuess}"`, text: `${list.length} candidates. Use Library search to pick the exact printing.`, imgData });
+          setScanStatus(`Found ${list.length} candidates for "${hints.nameGuess}". Use Library to pick exact printing.`);
+          // Pre-fill library search
+          els.librarySearchInput.value = hints.nameGuess;
+          return;
+        }
+      } catch (err) {
+        console.warn('name search failed', err);
+      }
+    }
+
+    // 3) Nothing resolved
+    addScanLog({ status: 'warn', title: 'Could not identify card', text: hints.raw ? `OCR: ${hints.raw.slice(0, 120)}` : 'No text detected.', imgData });
+    setScanStatus('Could not identify card. Try better lighting, or use manual set+number.');
+  }
+
+  function addScanLog({ status, title, text, imgData }) {
+    const entry = { id: uid(), status, title, text, imgData: imgData || '', ts: now() };
+    // prepend
+    const list = getScanLog();
+    list.unshift(entry);
+    // cap
+    while (list.length > 20) list.pop();
+    saveScanLog(list);
+    renderScanLog();
+  }
+
+  function getScanLog() {
+    try {
+      const raw = localStorage.getItem('pokedexScanLogV1');
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch { return []; }
+  }
+  function saveScanLog(list) {
+    try { localStorage.setItem('pokedexScanLogV1', JSON.stringify(list)); } catch { /* quota */ }
+  }
+  function clearScanLog() { saveScanLog([]); renderScanLog(); }
+  function renderScanLog() {
+    const list = getScanLog();
+    if (!list.length) {
+      els.scanLogList.innerHTML = '<div class="empty-note small">No scans yet.</div>';
+      return;
+    }
+    els.scanLogList.innerHTML = list.map(e => `
+      <div class="scan-log-entry ${esc(e.status || 'info')}">
+        ${e.imgData ? `<img class="scan-log-thumb" src="${e.imgData}" alt="" />` : ''}
+        <div class="scan-log-meta">
+          <div class="scan-log-title">${esc(e.title || '')}</div>
+          <div class="scan-log-text">${esc(e.text || '')}</div>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  async function runScanManual() {
+    const raw = String(els.scanManualInput.value || '').trim();
+    if (!raw) { setScanStatus('Enter a name or set-number (e.g. sv2a-001).'); return; }
+    const dbLang = els.scanApiLangSelect.value || 'en';
+    // Try parse as set-number
+    const m = raw.match(/^([a-zA-Z0-9]+)[-\s]+(\d+[a-zA-Z]?)$/);
+    if (m) {
+      const cardId = `${m[1].toLowerCase()}-${m[2]}`;
+      setScanStatus(`Resolving ${cardId}...`);
+      try {
+        const p = await addPrintingById(cardId, dbLang, 'scan-manual');
+        addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || ''} #${p.localId}`, imgData: '' });
+        setScanStatus(`Added ${p.name}.`);
+        els.scanManualInput.value = '';
+        refreshAfterChange();
+        return;
+      } catch (err) {
+        if (dbLang !== 'en') {
+          try {
+            const p = await addPrintingById(cardId, 'en', 'scan-manual');
+            addScanLog({ status: 'good', title: `Added: ${p.name}`, text: `${p.set?.name || ''} #${p.localId} (EN)`, imgData: '' });
+            setScanStatus(`Added ${p.name} (EN fallback).`);
+            els.scanManualInput.value = '';
+            refreshAfterChange();
+            return;
+          } catch (_) {}
+        }
+        setScanStatus(`Could not resolve "${cardId}".`);
+        return;
+      }
+    }
+    // Treat as name search
+    els.librarySearchInput.value = raw;
+    showTab('library');
+    runLibrarySearch();
+    setScanStatus(`Sent "${raw}" to Library search.`);
+  }
+
+  function bindScanner() {
+    els.cameraScanBtn.addEventListener('click', toggleScanner);
+    els.scannerCloseBtn.addEventListener('click', closeScanner);
+    els.scanStartBtn.addEventListener('click', startCamera);
+    els.scanStopBtn.addEventListener('click', stopCamera);
+    els.scanCaptureBtn.addEventListener('click', runScanCapture);
+    els.scanManualBtn.addEventListener('click', runScanManual);
+    els.scanManualInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') runScanManual(); });
+    els.scanClearBtn.addEventListener('click', clearScanLog);
+  }
+
+  // -------------------- EXPORT / IMPORT --------------------
+  function exportCollection() {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      app: 'pokedex-collection',
+      version: 1,
+      store,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pokedex-collection-${new Date().toISOString().slice(0,10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function importCollection(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const incoming = parsed.store || parsed;
+      if (!incoming || typeof incoming !== 'object' || !incoming.printings) {
+        alert('That file does not look like a Pokédex collection export.');
+        return;
+      }
+      if (!confirm('Import this collection? This will MERGE with your current collection (existing entries kept).')) return;
+      // Merge printings
+      const current = loadStore();
+      for (const [id, p] of Object.entries(incoming.printings || {})) {
+        if (!current.printings[id]) {
+          current.printings[id] = p;
+        } else {
+          // merge: keep owned/qty max
+          const ex = current.printings[id];
+          ex.owned = ex.owned || p.owned;
+          ex.qty = Math.max(Number(ex.qty)||0, Number(p.qty)||0);
+          if (ex.qty > 0) ex.owned = true;
+          ex.ownedVariants = { ...(p.ownedVariants || {}), ...(ex.ownedVariants || {}) };
+        }
+      }
+      // Merge goals
+      const existingGoalIds = new Set((current.goals || []).map(g => g.id));
+      for (const g of (incoming.goals || [])) {
+        if (!g.id || !existingGoalIds.has(g.id)) current.goals.push(g);
+      }
+      // Merge display choices
+      current.displayChoices = { ...(incoming.displayChoices || {}), ...(current.displayChoices || {}) };
+      store = current;
+      saveStore();
+      refreshAfterChange();
+      renderGoals();
+      alert('Import complete.');
+    } catch (err) {
+      console.error(err);
+      alert('Import failed: ' + (err.message || err));
+    } finally {
+      els.importInput.value = '';
+    }
+  }
+
+  // -------------------- EVO PRELOAD --------------------
+  async function preloadOwnedEvolution() {
+    const groups = buildPokemonGroups().filter(g => g.ownedPrintingCount > 0 && g.dex !== 99999);
+    const missing = groups.filter(g => !evoCache.byDex[g.dex]).slice(0, 60);
+    if (!missing.length) return;
+    // fetch in small batches to be polite
+    await mapLimit(missing, 3, async (g) => {
+      try { await fetchEvolutionForDex(g.dex); } catch { /* ignore */ }
+    });
+    // Refresh if on collection view with evo sort
+    if (ui.tab === 'collection' && ui.collectionSort === 'evo-az') {
+      renderCollection();
+    }
+  }
+
+  // -------------------- INIT --------------------
+  function bind() {
+    els.loginForm.addEventListener('submit', handleLogin);
+    els.logoutBtn.addEventListener('click', handleLogout);
+    els.loginLensBtn.addEventListener('click', () => {
+      els.loginError.textContent = 'Scanner available after login. Open the Pokédex first.';
+    });
+
+    bindTabs();
+    bindCollectionControls();
+    bindDetailActions();
+    bindLibrary();
+    bindGoals();
+    bindScanner();
+
+    els.exportBtn.addEventListener('click', exportCollection);
+    els.importInput.addEventListener('change', (e) => importCollection(e.target.files?.[0]));
+  }
+
+  function init() {
+    bind();
+    renderScanLog();
+
+    if (isLoggedIn()) {
+      showApp();
+    } else {
+      showLogin();
+    }
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+
+})();
